@@ -174,42 +174,22 @@ db.version(5).stores({
   });
 });
 
-// True while syncWithWiki is applying inbound changes to db.tasks / db.tracks.
-// The mutation hooks check it so a sync's own writes don't schedule another
-// push → no loop.
-let syncWriting = false;
+// Tag only the transaction importing a remote snapshot. Edits in other
+// transactions (including another open tab) are still outbound changes.
+function timestampEdit(mods, original, tx) {
+  if (!tx.wikiImport) scheduleSyncPush();
+  if ('updated_at' in mods) return mods;
+  return { ...mods, updated_at: Math.max(Date.now(), (original.updated_at || 0) + 1) };
+}
 
-// Auto-bump updated_at on every task mutation. Sync code passes an explicit
-// updated_at to skip the bump (so inbound merges don't loop back as outbound
-// changes on the next sync). User-driven mutations (syncWriting === false) also
-// schedule a debounced push so local edits propagate to the wiki without a
-// manual sync.
-db.tasks.hook('creating', (_primKey, obj) => {
-  if (obj.updated_at == null) obj.updated_at = Date.now();
-  if (obj.deleted_at == null) obj.deleted_at = 0;
-  if (!syncWriting) scheduleSyncPush();
-});
-db.tasks.hook('updating', (mods) => {
-  if (!syncWriting) scheduleSyncPush();
-  if (!('updated_at' in mods)) {
-    return { ...mods, updated_at: Date.now() };
-  }
-  return mods;
-});
-
-// Same contract for tracks (v5). A rename / icon / category edit now has to
-// reach the feed, so track mutations schedule a push too.
-db.tracks.hook('creating', (_primKey, obj) => {
-  if (obj.updated_at == null) obj.updated_at = Date.now();
-  if (!syncWriting) scheduleSyncPush();
-});
-db.tracks.hook('updating', (mods) => {
-  if (!syncWriting) scheduleSyncPush();
-  if (!('updated_at' in mods)) {
-    return { ...mods, updated_at: Date.now() };
-  }
-  return mods;
-});
+for (const table of [db.tasks, db.tracks]) {
+  table.hook('creating', (_key, record, tx) => {
+    if (record.updated_at == null) record.updated_at = Date.now();
+    if (table === db.tasks && record.deleted_at == null) record.deleted_at = 0;
+    if (!tx.wikiImport) scheduleSyncPush();
+  });
+  table.hook('updating', timestampEdit);
+}
 
 async function ensureDbOpen() {
   if (db.isOpen()) return;
@@ -265,71 +245,48 @@ async function listActive() {
   return arr;
 }
 
+// Scriptable installs one standalone file. Keep this function identical in
+// both clients; the parity test exercises Dexie rows and feed-shaped records.
+function composeTaskDay(tasks, tracks, today, tomorrow) {
+  const inactive = tracks.filter(track => track.category === 'inactive');
+  const inactiveIds = new Set(inactive.map(track => track.id).filter(id => id != null));
+  const inactiveNames = new Set(inactive.map(track => track.name).filter(Boolean));
+  const visible = tasks.filter(task => !task.deleted_at &&
+    !inactiveIds.has(task.track_id) && !inactiveNames.has(task.track_name));
+  const byText = (a, b) => a.text.localeCompare(b.text, 'ru') ||
+    String(a.external_id ?? a.id).localeCompare(String(b.external_id ?? b.id));
+  const active = visible.filter(task => !task.done_at);
+  const rank = task => Number.isSafeInteger(task.planned_order) && task.planned_order > 0
+    ? task.planned_order : Number.MAX_SAFE_INTEGER;
+  const selected = active.filter(task => task.planned_for === today)
+    .sort((a, b) => rank(a) - rank(b) || byText(a, b));
+  const due = active.filter(task => task.deadline === today && task.planned_for !== today).sort(byText);
+  const overdue = active.filter(task => task.deadline && task.deadline < today)
+    .sort((a, b) => a.deadline.localeCompare(b.deadline) || byText(a, b));
+  const todays = [...selected, ...due];
+  const tomorrows = active.filter(task => task.deadline === tomorrow && task.planned_for !== today).sort(byText);
+  const later = active.filter(task => task.deadline > tomorrow && task.planned_for !== today)
+    .sort((a, b) => a.deadline.localeCompare(b.deadline) || byText(a, b));
+  const noDate = active.filter(task => !task.deadline && task.planned_for !== today);
+  const completed = visible.filter(task => {
+    if (!task.done_at || (task.planned_for !== today && task.deadline !== today)) return false;
+    if (typeof task.done_at === 'string') return task.done_at.slice(0, 10) === today;
+    const day = new Date(task.done_at);
+    const localDate = [day.getFullYear(), String(day.getMonth() + 1).padStart(2, '0'),
+      String(day.getDate()).padStart(2, '0')].join('-');
+    return localDate === today;
+  });
+  let state = 'free';
+  if (todays.length) state = 'active';
+  else if (completed.length) state = 'complete';
+  else if (overdue.length || tomorrows.length) state = 'unplanned';
+  return { state, active, selected, due, todays, overdue, tomorrows, later, noDate, completed };
+}
+
 function startOfTodayMs() {
   const d = new Date();
   d.setHours(0, 0, 0, 0);
   return d.getTime();
-}
-
-// ---------- stuck/fresh classification for Today screen ----------
-
-const STUCK_HOUR = 16;
-
-// Pure: is task currently stuck given a specific moment?
-// stuck = deadline < today
-//      OR (deadline = today AND now >= 16:00 AND not engaged today)
-// "Engaged today" (updated_at >= start of today) means the task was created,
-// edited, or had its deadline shifted onto today *today* — it just got placed
-// here, so give it grace until end of day instead of nagging it as stuck.
-function isStuckNow(task, now = new Date()) {
-  if (!task.deadline) return false;
-  const today = todayISO();
-  if (task.deadline < today) return true;
-  if (task.deadline === today && now.getHours() >= STUCK_HOUR) {
-    if ((task.updated_at || task.created_at) >= startOfTodayMs()) return false;
-    return true;
-  }
-  return false;
-}
-
-// fresh = deadline = today AND (now < 16:00 OR engaged today)
-function isFreshForToday(task, now = new Date()) {
-  if (!task.deadline) return false;
-  const today = todayISO();
-  if (task.deadline !== today) return false;
-  if (now.getHours() < STUCK_HOUR) return true;
-  if ((task.updated_at || task.created_at) >= startOfTodayMs()) return true;
-  return false;
-}
-
-function daysBetweenIso(fromIso, toIso) {
-  // Use UTC math: local-time subtraction breaks by ±1h on DST transitions
-  // and Math.round usually saves us, but UTC removes the failure mode entirely.
-  const [y1, m1, d1] = fromIso.split('-').map(Number);
-  const [y2, m2, d2] = toIso.split('-').map(Number);
-  const a = Date.UTC(y1, m1 - 1, d1);
-  const b = Date.UTC(y2, m2 - 1, d2);
-  return Math.round((b - a) / 86400000);
-}
-
-// Pure derivations from a pre-loaded active list — renderToday calls listActive
-// once and feeds the result through these instead of re-scanning the table per
-// section.
-
-function stuckFromActive(active, now = new Date()) {
-  return active.filter(t => isStuckNow(t, now))
-    .sort((a, b) => {
-      // Oldest deadline first (most overdue on top).
-      const ad = a.deadline || '9999-12-31';
-      const bd = b.deadline || '9999-12-31';
-      if (ad !== bd) return ad < bd ? -1 : 1;
-      return a.created_at - b.created_at;
-    });
-}
-
-function freshFromActive(active, now = new Date()) {
-  return active.filter(t => isFreshForToday(t, now))
-    .sort((a, b) => a.created_at - b.created_at);
 }
 
 async function listJournal() {
@@ -346,6 +303,49 @@ async function listAllDone() {
   const arr = await db.tasks.where('done_at').above(0).filter(isLive).toArray();
   arr.sort((a, b) => b.done_at - a.done_at);
   return arr;
+}
+
+async function trashTask(id) {
+  return db.transaction('rw', db.tasks, async () => {
+    const task = await db.tasks.get(id);
+    if (!task || task.deleted_at) return null;
+    const deletedAt = Date.now();
+    await db.tasks.update(id, { deleted_at: deletedAt });
+    return deletedAt;
+  });
+}
+
+async function deleteTaskWithUndo(id) {
+  const deletedAt = await trashTask(id);
+  if (!deletedAt) return;
+  showSnackbar({ label: 'Задача удалена', onUndo: async () => {
+    await restoreTask(id, deletedAt);
+    await renderMain();
+  } });
+}
+
+async function restoreTask(id, deletedAt) {
+  return db.transaction('rw', db.tasks, async () => {
+    const task = await db.tasks.get(id);
+    if (!deletedAt || task?.deleted_at !== deletedAt) return false;
+    await db.tasks.update(id, { deleted_at: 0 });
+    return true;
+  });
+}
+
+// The review sheet supplies only explicitly selected local IDs. A task whose
+// date changed elsewhere while the sheet was open is no longer a candidate.
+async function clearReviewedDeadlines(ids) {
+  return db.transaction('rw', db.tasks, async () => {
+    const candidates = await db.tasks.bulkGet([...new Set(ids)]);
+    let changed = 0;
+    for (const task of candidates) {
+      if (!task || task.done_at || task.deleted_at || task.deadline !== '2026-10-31') continue;
+      await db.tasks.update(task.id, { deadline: null });
+      changed++;
+    }
+    return changed;
+  });
 }
 
 async function deleteAllDone() {
@@ -603,7 +603,7 @@ function setTodayFilter(on) {
 // No-date tasks hidden (per design 2026-05-27).
 function filterTodayOverdue(tasks) {
   const today = todayISO();
-  return tasks.filter(t => t.deadline && t.deadline <= today);
+  return tasks.filter(t => t.planned_for === today || (t.deadline && t.deadline <= today));
 }
 
 function iconNode(name) {
@@ -852,8 +852,6 @@ function activeCardNode(task, tracksById, opts) {
 // ---------- undo snackbar ----------
 
 let snackbarTimer = null;
-let editingBlockerTaskId = null;
-let splittingTaskId = null;
 
 // Bulk-selection mode (мультивыбор задач на экране Задачи → перенос на дату).
 let selectionMode = false;
@@ -862,7 +860,7 @@ let selectionBarEl = null;
 
 function showSnackbar({ label: labelText, onUndo }) {
   if (snackbarTimer) { clearTimeout(snackbarTimer); snackbarTimer = null; }
-  document.querySelectorAll('.snackbar').forEach(n => n.remove());
+  document.querySelectorAll('.snackbar:not(.wiki-auth-notice)').forEach(n => n.remove());
 
   const sb = el('div', { class: 'snackbar' }, [
     el('span', { class: 'snackbar-label', text: labelText }),
@@ -900,25 +898,6 @@ function showUndoSnackbar(taskId) {
       await renderMain();
     },
   });
-}
-
-async function commitMoveDeadline(task, next) {
-  if (!next || next === task.deadline) return;
-  const prev = task.deadline || null;
-  try {
-    await db.tasks.update(task.id, { deadline: next });
-    showSnackbar({
-      label: 'Перенесено',
-      onUndo: async () => {
-        await db.tasks.update(task.id, { deadline: prev });
-        await renderMain();
-      },
-    });
-    await renderMain();
-  } catch (e) {
-    if (isIdbDisconnectError(e)) { await recoverDb(); return; }
-    showError(e);
-  }
 }
 
 // ---------- bulk selection (мультивыбор → перенос на дату) ----------
@@ -1075,8 +1054,14 @@ function journalCardNode(task, tracksById) {
 
 const PAGE_COUNT = 4;
 const PAGE_WIDTH_PCT = 100 / PAGE_COUNT; // 25
-let currentPage = 1; // 0 = сегодня, 1 = morning (default), 2 = calendar, 3 = tracks
+// The installed app and the widget shortcut open the day's plan.
+// Browser visits to the ordinary URL retain the Tasks list.
+const installedApp = navigator.standalone === true || window.matchMedia('(display-mode: standalone)').matches;
+let currentPage = installedApp || location.hash === '#today' ? 0 : 1;
 let pagerEl = null;
+window.addEventListener('hashchange', () => {
+  if (location.hash === '#today' && pagerEl) setPage(0);
+});
 let tabbarEl = null;
 let plusBtnEl = null;
 
@@ -1129,6 +1114,9 @@ async function renderApp() {
 
 function setPage(idx, animate = true) {
   currentPage = Math.max(0, Math.min(PAGE_COUNT - 1, idx));
+  if (currentPage !== 0 && location.hash === '#today') {
+    history.replaceState(history.state, '', location.pathname + location.search);
+  }
   if (!animate) pagerEl.classList.add('no-anim');
   pagerEl.style.transform = `translateX(${-currentPage * PAGE_WIDTH_PCT}%)`;
   if (!animate) requestAnimationFrame(() => pagerEl.classList.remove('no-anim'));
@@ -1269,7 +1257,6 @@ function attachPagerSwipe(node) {
     if (e.target.closest('[data-no-swipe]')) return;
     if (trackingId !== null) return;
     trackingId = e.pointerId;
-    try { node.setPointerCapture(e.pointerId); } catch {}
     active = true;
     dragging = false;
     startX = e.clientX;
@@ -1287,6 +1274,8 @@ function attachPagerSwipe(node) {
     if (!dragging) {
       if (Math.abs(dx) < 10) return;
       if (Math.abs(dx) > Math.abs(dy) * 1.3) {
+        // A normal click must reach its button. Capture only an actual swipe.
+        try { node.setPointerCapture(e.pointerId); } catch {}
         dragging = true;
         node.classList.add('dragging');
       } else {
@@ -1348,6 +1337,8 @@ function attachPagerSwipe(node) {
 
 // ---------- render: Morning (main) ----------
 
+let inactiveExpanded = false;
+
 async function renderMorning() {
   const page = document.querySelector('.page-morning');
   if (!page) return;
@@ -1357,8 +1348,10 @@ async function renderMorning() {
   const tracksById = new Map(tracks.map(t => [t.id, t]));
 
   const todayFilter = isTodayFilterOn();
-  const todayList = filterTodayOverdue(active);
-  const visible = todayFilter ? todayList : active;
+  const dormant = active.filter(t => tracksById.get(t.track_id)?.category === 'inactive');
+  const available = active.filter(t => tracksById.get(t.track_id)?.category !== 'inactive');
+  const todayList = filterTodayOverdue(available);
+  const visible = todayFilter ? todayList : available;
 
   const screen = el('div', { class: 'screen' });
   const topRegion = el('div', { class: 'top-region' });
@@ -1397,7 +1390,7 @@ async function renderMorning() {
 
   let wrap = null;
 
-  if (visible.length === 0) {
+  if (visible.length === 0 && (!dormant.length || todayFilter)) {
     topRegion.append(el('div', {
       class: 'empty',
       text: (todayFilter && active.length > 0)
@@ -1429,6 +1422,26 @@ async function renderMorning() {
       }
     }
     topRegion.append(wrap);
+  }
+
+  if (dormant.length && !todayFilter) {
+    const groups = groupByTrack(dormant, tracksById);
+    const list = el('div', { class: 'inactive-task-list' });
+    const toggle = settingsRow({ icon: 'archive', label: 'Неактивные',
+      rightText: String(dormant.length), chevron: true, onClick: () => {
+        inactiveExpanded = !inactiveExpanded;
+        display();
+      } });
+    function display() {
+      toggle.setAttribute('aria-expanded', String(inactiveExpanded));
+      list.hidden = !inactiveExpanded;
+      if (inactiveExpanded && !list.childElementCount) {
+        for (const group of groups) list.append(trackSubsectionNode(group.track, group.tasks, tracksById));
+        renderLucide();
+      }
+    }
+    display();
+    topRegion.append(el('section', { class: 'inactive-tasks' }, [toggle, list]));
   }
 
   const updateCollapseAllIcon = () => {
@@ -1486,477 +1499,310 @@ function formatDateShort(iso) {
   return d.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' }).replace('.', '');
 }
 
-function ageColorVar(days) {
-  if (days >= 8) return 'var(--age-4)';
-  if (days >= 4) return 'var(--age-3)';
-  if (days >= 2) return 'var(--age-2)';
-  return 'var(--age-1)';
-}
+const todayDateFormat = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'long' });
+const todayWeekdayFormat = new Intl.DateTimeFormat('ru-RU', { weekday: 'long' });
 
-function stuckBlockNode(task, tracksById) {
-  const days = task.deadline
-    ? Math.max(1, daysBetweenIso(task.deadline, todayISO()))
-    : 1;
-  const word = pluralizeDays(days).toUpperCase();
-  const track = task.track_id && tracksById ? tracksById.get(task.track_id) : null;
-  const isEditingBlocker = editingBlockerTaskId === task.id;
-  const isSplitting = splittingTaskId === task.id;
-
-  const card = el('div', {
-    class: 'stuck-card-d',
-    dataset: { id: String(task.id) },
-    style: { '--card-age': ageColorVar(days) },
-  });
-
-  // Left: 4px age stripe
-  card.append(el('div', { class: 'stuck-stripe' }));
-
-  // Age block: number + word + flame
-  const flame = iconNode('flame');
-  flame.classList.add('stuck-age-flame');
-  card.append(el('div', { class: 'stuck-age-block' }, [
-    el('div', { class: 'stuck-age-num', text: String(days) }),
-    el('div', { class: 'stuck-age-word', text: word }),
-    flame,
-  ]));
-
-  // Main column
-  const main = el('div', { class: 'stuck-main' });
-
-  // Title row: task icon + title (icon top-aligned with title)
-  const taskIcon = iconNode(task.icon || DEFAULT_ICON);
-  taskIcon.classList.add('stuck-task-icon-d');
-  const left = el('div', { class: 'stuck-left-d' }, [
-    el('div', { class: 'stuck-title-row-d' }, [
-      taskIcon,
-      el('div', { class: 'stuck-title-d', text: task.text }),
-    ]),
-  ]);
-
-  // Track pill (replaces meta line; date dropped)
-  if (track) {
-    left.append(el('div', { class: 'stuck-track-pill-d' }, [
-      iconNode(track.icon || 'layers'),
-      el('span', { text: track.name }),
-    ]));
-  }
-
-  // Optional blocker chip — hidden during blocker edit or split
-  if (task.blocker && !isEditingBlocker && !isSplitting) {
-    const xBtn = el('button', {
-      type: 'button', class: 'stuck-note-x', 'aria-label': 'Снять блокер',
-      onclick: async (ev) => {
-        ev.stopPropagation();
-        try {
-          await db.tasks.update(task.id, { blocker: null });
-          renderMain().catch(showError);
-        } catch (e) {
-          if (isIdbDisconnectError(e)) { await recoverDb(); return; }
-          showError(e);
-        }
-      },
-    }, [iconNode('x')]);
-    left.append(el('button', {
-      type: 'button', class: 'stuck-note',
-      onclick: (ev) => {
-        if (ev.target.closest('.stuck-note-x')) return;
-        ev.stopPropagation();
-        editingBlockerTaskId = task.id;
-        renderMain().catch(showError);
-      },
-    }, [iconNode('lock'), el('span', { text: task.blocker }), xBtn]));
-  }
-
-  // Trash button (top-right) — soft-delete without confirmation
-  const trash = el('button', {
-    type: 'button', class: 'stuck-trash-d', 'aria-label': 'Удалить',
-    onclick: async (ev) => {
-      ev.stopPropagation();
-      try {
-        await db.tasks.update(task.id, { deleted_at: Date.now() });
-        renderMain().catch(showError);
-      } catch (e) {
-        if (isIdbDisconnectError(e)) { await recoverDb(); return; }
-        showError(e);
-      }
-    },
-  }, [iconNode('trash-2')]);
-
-  main.append(el('div', { class: 'stuck-top-d' }, [left, trash]));
-
-  // Bottom: split-bar / blocker edit-bar / segmented action bar
-  if (isSplitting) {
-    main.append(buildSplitBar(task));
-  } else if (isEditingBlocker) {
-    main.append(buildBlockerEditBar(task));
-  } else {
-    const segs = [
-      {
-        icon: 'lock', label: 'Блокер',
-        onClick: () => {
-          editingBlockerTaskId = task.id;
-          renderMain().catch(showError);
-        },
-      },
-      {
-        icon: 'calendar', label: 'Сдвинуть', kind: 'date',
-        value: task.deadline || todayISO(),
-        onChange: (next) => commitMoveDeadline(task, next),
-      },
-      {
-        icon: 'split', label: 'Разделить',
-        onClick: () => {
-          splittingTaskId = task.id;
-          renderMain().catch(showError);
-        },
-      },
-      {
-        icon: 'check', label: 'Завершить', accent: true,
-        onClick: async () => {
-          if (card.classList.contains('stamping') || card.classList.contains('removing')) return;
-          try {
-            await playStampImpact(card, task);
-            await markDone(task.id);
-            showUndoSnackbar(task.id);
-            setTimeout(() => { renderMain().catch(showError); }, 60);
-          } catch (e) {
-            card.classList.remove('stamping');
-            if (isIdbDisconnectError(e)) { await recoverDb(); return; }
-            showError(e);
-          }
-        },
-      },
-    ];
-    const segbar = el('div', { class: 'stuck-segbar' });
-    segs.forEach((s, i) => {
-      if (i > 0) segbar.append(el('div', { class: 'stuck-seg-divider' }));
-      segbar.append(s.kind === 'date' ? stuckSegDateBtn(s) : stuckSegBtn(s));
-    });
-    main.append(segbar);
-  }
-
-  card.append(main);
-
-  // Tap outside buttons → open edit sheet (suspended while editing blocker / splitting)
-  card.addEventListener('click', (ev) => {
-    if (ev.target.closest('button')) return;
-    if (ev.target.closest('.stuck-seg')) return;
-    if (ev.target.closest('.stuck-edit-bar')) return;
-    if (ev.target.closest('.stuck-split-bar')) return;
-    if (isEditingBlocker || isSplitting) return;
-    openSheet({ task });
-  });
-
-  return card;
-}
-
-function buildBlockerEditBar(task) {
-  const input = el('input', {
-    type: 'text', class: 'stuck-edit-input', value: task.blocker || '',
-    placeholder: 'что мешает?', maxLength: 120, autocomplete: 'off',
-  });
-
-  const commit = async () => {
-    const value = input.value.trim();
-    try {
-      await db.tasks.update(task.id, { blocker: value || null });
-      editingBlockerTaskId = null;
-      renderMain().catch(showError);
-    } catch (e) {
-      if (isIdbDisconnectError(e)) { await recoverDb(); return; }
-      showError(e);
-    }
-  };
-
-  const cancel = el('button', {
-    type: 'button', class: 'stuck-edit-cancel', text: 'отмена',
-    onclick: (ev) => {
-      ev.stopPropagation();
-      editingBlockerTaskId = null;
-      renderMain().catch(showError);
-    },
-  });
-
-  const save = el('button', {
-    type: 'button', class: 'stuck-edit-save',
-    onclick: (ev) => { ev.stopPropagation(); commit(); },
-  }, [iconNode('check'), el('span', { text: 'сохранить' })]);
-
-  input.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Enter') {
-      ev.preventDefault();
-      commit();
-    } else if (ev.key === 'Escape') {
-      ev.preventDefault();
-      cancel.click();
-    }
-  });
-
-  const bar = el('div', { class: 'stuck-edit-bar' }, [
-    el('div', { class: 'stuck-edit-input-row' }, [
-      iconNode('lock'),
-      el('div', { class: 'stuck-edit-input-box' }, [input]),
-    ]),
-    el('div', { class: 'stuck-edit-actions' }, [cancel, save]),
-  ]);
-
-  setTimeout(() => {
-    input.focus();
-    input.setSelectionRange(input.value.length, input.value.length);
-    bar.scrollIntoView({ block: 'center', behavior: 'smooth' });
-  }, 30);
-
-  return bar;
-}
-
-const SPLIT_MAX_ROWS = 5;
-
-function buildSplitBar(task) {
-  const rows = el('div', { class: 'stuck-split-rows' });
-  const plusBtn = el('button', { type: 'button', class: 'stuck-split-plus' },
-    [iconNode('plus'), el('span', { text: 'добавить шаг' })]);
-  const cancelBtn = el('button', { type: 'button', class: 'stuck-edit-cancel', text: 'отмена' });
-  const saveBtn = el('button', { type: 'button', class: 'stuck-split-save' },
-    [iconNode('split'), el('span', { text: 'разделить' })]);
-  const bar = el('div', { class: 'stuck-split-bar' }, [
-    rows,
-    plusBtn,
-    el('div', { class: 'stuck-split-actions' }, [cancelBtn, saveBtn]),
-  ]);
-
-  const updateXVisibility = () => {
-    const count = rows.children.length;
-    [...rows.children].forEach(r => {
-      const x = r.querySelector('.stuck-split-row-x');
-      if (x) x.style.display = count > 2 ? '' : 'none';
-    });
-  };
-  const updatePlusVisibility = () => {
-    plusBtn.style.display = rows.children.length < SPLIT_MAX_ROWS ? '' : 'none';
-  };
-  const updateSaveState = () => {
-    const filled = [...rows.children].filter(r => r.querySelector('input').value.trim()).length;
-    const enabled = filled >= 2;
-    saveBtn.disabled = !enabled;
-    saveBtn.classList.toggle('disabled', !enabled);
-  };
-
-  const cancel = () => {
-    splittingTaskId = null;
-    renderMain().catch(showError);
-  };
-  cancelBtn.addEventListener('click', (ev) => { ev.stopPropagation(); cancel(); });
-
-  const doSave = async () => {
-    if (saveBtn.disabled) return;
-    const values = [...rows.children]
-      .map(r => r.querySelector('input').value.trim())
-      .filter(Boolean);
-    if (values.length < 2) return;
-    try {
-      const orig = await db.tasks.get(task.id);
-      if (!orig) { splittingTaskId = null; await renderMain(); return; }
-      const newIds = [];
-      const now = Date.now();
-      await db.transaction('rw', db.tasks, async () => {
-        for (const text of values) {
-          const id = await db.tasks.add({
-            icon: orig.icon || DEFAULT_ICON,
-            text,
-            notes: '',
-            deadline: orig.deadline || null,
-            track_id: orig.track_id || null,
-            created_at: now,
-            done_at: 0,
-            blocker: null,
-          });
-          newIds.push(id);
-        }
-        await db.tasks.update(task.id, { deleted_at: now });
-      });
-      splittingTaskId = null;
-      showSnackbar({
-        label: `Разделено на ${values.length}`,
-        onUndo: async () => {
-          const undoTs = Date.now();
-          await db.transaction('rw', db.tasks, async () => {
-            for (const id of newIds) {
-              try { await db.tasks.update(id, { deleted_at: undoTs }); } catch {}
-            }
-            // Restore the original by clearing its tombstone instead of re-adding.
-            await db.tasks.update(orig.id, { deleted_at: 0 });
-          });
-          await renderMain();
-        },
-      });
-      await renderMain();
-    } catch (e) {
-      if (isIdbDisconnectError(e)) { await recoverDb(); return; }
-      showError(e);
-    }
-  };
-  saveBtn.addEventListener('click', (ev) => { ev.stopPropagation(); doSave(); });
-
-  const addRow = (focus = false) => {
-    if (rows.children.length >= SPLIT_MAX_ROWS) return null;
-    const input = el('input', {
-      type: 'text', class: 'stuck-split-input',
-      placeholder: rows.children.length === 0 ? 'что сделать сначала?' : 'дальше…',
-      maxLength: 120, autocomplete: 'off',
-    });
-    const row = el('div', { class: 'stuck-split-row' }, [
-      el('div', { class: 'stuck-split-input-box' }, [input]),
-      el('button', {
-        type: 'button', class: 'stuck-split-row-x', 'aria-label': 'Удалить шаг',
-        onclick: (ev) => {
-          ev.stopPropagation();
-          row.remove();
-          updateXVisibility();
-          updatePlusVisibility();
-          updateSaveState();
-        },
-      }, [iconNode('x')]),
-    ]);
-
-    input.addEventListener('input', updateSaveState);
-    input.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Enter') {
-        ev.preventDefault();
-        const isLast = row === rows.lastElementChild;
-        if (isLast) {
-          if (rows.children.length < SPLIT_MAX_ROWS) {
-            addRow(true);
-          } else {
-            doSave();
-          }
-        } else {
-          row.nextElementSibling.querySelector('input').focus();
-        }
-      } else if (ev.key === 'Escape') {
-        ev.preventDefault();
-        cancel();
-      }
-    });
-
-    rows.appendChild(row);
-    updateXVisibility();
-    updatePlusVisibility();
-    updateSaveState();
-    if (focus) setTimeout(() => input.focus(), 30);
-    return input;
-  };
-  plusBtn.addEventListener('click', (ev) => { ev.stopPropagation(); addRow(true); });
-
-  const firstInput = addRow();
-  addRow();
-
-  setTimeout(() => {
-    if (firstInput) firstInput.focus();
-    bar.scrollIntoView({ block: 'center', behavior: 'smooth' });
-  }, 30);
-
-  return bar;
-}
-
-function stuckSegDateBtn({ icon, label, value, onChange }) {
-  const input = el('input', {
-    type: 'date', class: 'stuck-seg-date-input', value: value || '',
-    onclick: (ev) => ev.stopPropagation(),
-    onchange: (ev) => { ev.stopPropagation(); if (input.value) onChange(input.value); },
-  });
-  return el('label', { class: 'stuck-seg stuck-seg-date' }, [
-    iconNode(icon),
-    el('span', { class: 'stuck-seg-label', text: label }),
-    input,
+function todayHeader(title, dateText, id) {
+  return el('header', { class: 'header today-header', 'data-no-swipe': '' }, [
+    el('div', { class: 'header-row' }, [el('h1', { id, text: title })]),
+    el('div', { class: 'sub', text: dateText }),
   ]);
 }
 
-function stuckSegBtn({ icon, label, onClick, accent }) {
-  return el('button', {
-    type: 'button', class: 'stuck-seg' + (accent ? ' stuck-seg-accent' : ''),
-    onclick: (ev) => { ev.stopPropagation(); onClick(); },
-  }, [iconNode(icon), el('span', { class: 'stuck-seg-label', text: label })]);
+function todayDeadline(deadline, today) {
+  return deadline === today ? 'Срок сегодня' : `Срок ${todayDateFormat.format(isoToDate(deadline))}`;
 }
 
-function freshRowNode(task, tracksById) {
-  const row = el('div', { class: 'fresh-row', dataset: { id: String(task.id) } });
+function todayTaskRow(task, today) {
   const check = el('button', {
-    type: 'button', class: 'fresh-check', 'aria-label': 'Завершить',
-    onclick: async (ev) => {
-      ev.stopPropagation();
-      if (row.classList.contains('removing')) return;
+    type: 'button', class: 'fresh-check', 'data-no-swipe': '', 'aria-label': `Выполнить: ${task.text}`,
+    onclick: async () => {
+      if (check.classList.contains('filling')) return;
       check.classList.add('filling');
-      renderLucide();
       try {
-        await new Promise(r => setTimeout(r, 220));
-        row.classList.add('removing');
         await markDone(task.id);
         showUndoSnackbar(task.id);
         setTimeout(() => { renderMain().catch(showError); }, 200);
       } catch (e) {
-        row.classList.remove('removing');
         check.classList.remove('filling');
         if (isIdbDisconnectError(e)) { await recoverDb(); return; }
         showError(e);
       }
     },
   }, [iconNode('check')]);
-  row.append(iconNode(task.icon || DEFAULT_ICON), el('span', { class: 'fresh-text', text: task.text }), check);
-  row.addEventListener('click', (ev) => {
-    if (ev.target.closest('button')) return;
-    openSheet({ task });
+  return el('div', { class: 'today-task', dataset: { id: String(task.id) } }, [
+    el('button', { type: 'button', class: 'today-task-edit', 'data-no-swipe': '', onclick: () => openSheet({ task }) }, [
+      iconNode(task.icon || DEFAULT_ICON),
+      el('span', { class: 'today-task-copy' }, [
+        el('span', { text: task.text }),
+        task.deadline && el('span', { class: 'today-deadline', text: todayDeadline(task.deadline, today) }),
+      ]),
+    ]),
+    check,
+  ]);
+}
+
+function todayTaskSection(label, tasks, today) {
+  return el('section', { class: 'today-task-section' }, [
+    el('h2', { class: 'today-section-label', text: label }),
+    el('div', { class: 'today-task-list' }, tasks.map(task => todayTaskRow(task, today))),
+  ]);
+}
+
+function openTodayDialog(className, today, headingId, children) {
+  const dialog = el('dialog', {
+    class: `today-dialog ${className}`, 'aria-labelledby': headingId, dataset: { date: today },
+    onclose: () => dialog.remove(),
+  }, children);
+  document.body.append(dialog);
+  dialog.showModal();
+  renderLucide();
+  return dialog;
+}
+
+function todayActionRow(icon, title, detail, action) {
+  return el('button', { type: 'button', class: 'today-action', 'data-no-swipe': '', onclick: action }, [
+    iconNode(icon),
+    el('span', { class: 'today-action-title', text: title }),
+    detail && el('span', { class: 'today-action-detail', text: detail }),
+    iconNode('chevron-right'),
+  ]);
+}
+
+function openTodayReview(tasks, today) {
+  const title = 'today-review-title';
+  const sheet = el('div', { class: 'sheet today-review-sheet' });
+  const dialog = openTodayDialog('sheet-backdrop today-review', today, title, [sheet]);
+  let index = 0;
+  let busy = false;
+  const close = () => { if (!busy) dialog.close(); };
+  attachSheetSwipeDown(sheet, close);
+  dialog.addEventListener('click', event => { if (event.target === dialog) close(); });
+  dialog.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
+
+  function showTask() {
+    const task = tasks[index];
+    const update = async (patch) => {
+      if (busy) return;
+      busy = true;
+      try {
+        await db.transaction('rw', db.tasks, db.tracks, async () => {
+          if (today !== todayISO()) return;
+          const live = await db.tasks.get(task.id);
+          if (!live || live.done_at || live.deleted_at || live.deadline !== task.deadline) return;
+          const track = live.track_id == null ? null : await db.tracks.get(live.track_id);
+          if (track?.category === 'inactive') return;
+          if (patch?.planned_for === today) {
+            if (live.planned_for === today) return;
+            const selected = await db.tasks.filter(t => !t.deleted_at && t.planned_for === today).toArray();
+            const last = selected.reduce((max, t) => Math.max(max, t.planned_order || 0), 0);
+            await db.tasks.update(live.id, { planned_for: today, planned_order: last + 1 });
+          } else if (patch) {
+            await db.tasks.update(live.id, patch);
+          } else {
+            await deleteTaskWithUndo(live.id);
+          }
+        });
+        dialog.close();
+        await renderMain();
+      } catch (e) {
+        if (isIdbDisconnectError(e)) { await recoverDb(); return; }
+        showError(e);
+      } finally {
+        busy = false;
+      }
+    };
+
+    sheet.style.transform = '';
+    sheet.replaceChildren(
+      el('div', { class: 'sheet-handle' }),
+      el('h2', { id: title, class: 'sheet-title', text: 'Просроченные', tabIndex: -1 }),
+      el('div', { class: 'today-review-position', text: `${index + 1} из ${tasks.length}` }),
+      el('div', { class: 'today-review-task' }, [
+        el('div', { class: 'sheet-title', text: task.text }),
+        el('div', { class: 'today-deadline', text: todayDeadline(task.deadline, today) }),
+      ]),
+      el('div', { class: 'today-review-actions' }, [
+        task.planned_for !== today && el('button', {
+          type: 'button', class: 'sheet-finish', onclick: () => update({ planned_for: today }),
+        }, [iconNode('sun'), 'Взять на сегодня']),
+        todayActionRow('calendar-minus', 'Снять срок', null, () => update({ deadline: null })),
+        todayActionRow('trash-2', 'Удалить', null, () => update(null)),
+      ]),
+      tasks.length > 1 && el('button', {
+        type: 'button', class: 'today-quiet-button', text: 'Следующая',
+        onclick: () => {
+          if (busy) return;
+          index = (index + 1) % tasks.length;
+          showTask();
+        },
+      }),
+    );
+    sheet.querySelector('h2').focus();
+    renderLucide();
+  }
+
+  showTask();
+  requestAnimationFrame(() => dialog.classList.add('open'));
+}
+
+function taskChoiceRow(task, subtitle, checked, onChange) {
+  const input = el('input', {
+    type: 'checkbox', class: 'task-choice-input', checked,
+    onchange: () => onChange(input.checked),
   });
-  return row;
+  return el('label', { class: 'today-task task-choice-row' }, [
+    el('span', { class: 'task-choice-control' }, [
+      input,
+      el('span', { class: 'select-check', 'aria-hidden': 'true' }, [checkBadgeSvg()]),
+    ]),
+    el('span', { class: 'today-task-copy' }, [
+      el('span', { text: task.text }),
+      subtitle && el('span', { class: 'task-choice-subtitle', text: subtitle }),
+    ]),
+  ]);
+}
+
+function openTodayPicker(tasks, today) {
+  const activeSelection = new Set();
+  const date = isoToDate(today);
+  const weekdays = ['воскресенье', 'понедельник', 'вторник', 'среду', 'четверг', 'пятницу', 'субботу'];
+  const saveLabel = el('span', { text: 'Сохранить · 0' });
+  const save = el('button', {
+    type: 'button', class: 'sheet-finish',
+    onclick: async () => {
+      if (save.disabled) return;
+      save.disabled = true;
+      try {
+        await db.transaction('rw', db.tasks, db.tracks, async () => {
+          if (today !== todayISO()) return;
+          const [candidates, tracks] = await Promise.all([
+            db.tasks.bulkGet([...activeSelection]), db.tracks.toArray(),
+          ]);
+          const day = composeTaskDay(candidates.filter(Boolean), tracks, today, tomorrowISO());
+          for (const [index, task] of day.active.entries()) {
+            const order = index + 1;
+            if (task.planned_for !== today || task.planned_order !== order) {
+              await db.tasks.update(task.id, { planned_for: today, planned_order: order });
+            }
+          }
+        });
+        dialog.close();
+        await renderMain();
+      } catch (e) {
+        if (isIdbDisconnectError(e)) { await recoverDb(); return; }
+        showError(e);
+      } finally {
+        save.disabled = false;
+      }
+    },
+  }, [iconNode('check'), saveLabel]);
+  const headingId = 'today-picker-title';
+  const dialog = openTodayDialog('today-picker', today, headingId, [
+    el('div', { class: 'today-picker-body' }, [
+      todayHeader('Выбрать дела', `На ${weekdays[date.getDay()]}, ${todayDateFormat.format(date)}`, headingId),
+      el('div', { class: 'today-task-list' }, tasks.map(task => taskChoiceRow(
+        task, task.deadline ? todayDateFormat.format(isoToDate(task.deadline)) : 'Без срока', false,
+        checked => {
+          if (checked) activeSelection.add(task.id);
+          else activeSelection.delete(task.id);
+          saveLabel.textContent = `Сохранить · ${activeSelection.size}`;
+        },
+      ))),
+    ]),
+    el('div', { class: 'today-picker-footer' }, [
+      save,
+      el('button', {
+        type: 'button', class: 'today-quiet-button', text: 'Отмена',
+        onclick: () => { if (!save.disabled) dialog.close(); },
+      }),
+    ]),
+  ]);
+  dialog.addEventListener('cancel', event => { if (save.disabled) event.preventDefault(); });
 }
 
 async function renderToday() {
   const page = document.querySelector('.page-today');
   if (!page) return;
-  page.replaceChildren();
 
-  const now = new Date();
-  let active, tracks;
+  // Closed tasks contribute to the day summary, and remain in the journal.
+  let tasks, tracks;
   try {
-    [active, tracks] = await Promise.all([listActive(), listTracks()]);
+    [tasks, tracks] = await Promise.all([db.tasks.filter(isLive).toArray(), listTracks()]);
   } catch (e) {
     if (isIdbDisconnectError(e)) { await recoverDb(); return; }
     showError(e);
     return;
   }
-  const stuck = stuckFromActive(active, now);
-  const fresh = freshFromActive(active, now);
-  const tracksById = new Map(tracks.map(t => [t.id, t]));
 
-  const screen = el('div', { class: 'screen' }, [
-    el('div', { class: 'header', 'data-no-swipe': '' }, [
-      el('div', { class: 'header-row' }, [el('h1', { text: 'Сегодня' })]),
-    ]),
+  const now = new Date();
+  const today = isoFromDate(now);
+  const tomorrow = new Date(now);
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  const day = composeTaskDay(tasks, tracks, today, isoFromDate(tomorrow));
+  const weekday = todayWeekdayFormat.format(now);
+  const screen = el('div', { class: 'screen today-screen', dataset: { state: day.state } }, [
+    todayHeader('Сегодня', `${weekday[0].toUpperCase()}${weekday.slice(1)}, ${todayDateFormat.format(now)}`),
   ]);
 
-  // Stuck blocks
-  if (stuck.length) {
-    screen.append(
-      el('div', { class: 'today-section-label', text: 'В ОЖИДАНИИ' }),
-      el('div', { class: 'stuck-list' }, stuck.map(t => stuckBlockNode(t, tracksById))),
-    );
+  if (day.state === 'active') {
+    if (day.selected.length) screen.append(todayTaskSection('ВЫБРАНО НА ДЕНЬ', day.selected, today));
+    if (day.due.length) {
+      screen.append(todayTaskSection(day.selected.length ? 'ЕЩЁ СО СРОКОМ СЕГОДНЯ' : 'СО СРОКОМ СЕГОДНЯ', day.due, today));
+    }
+  } else {
+    const [icon, title] = {
+      unplanned: ['sun', 'День не спланирован'],
+      complete: ['circle-check', 'На сегодня всё'],
+      free: ['sun', 'Свободно'],
+    }[day.state];
+    screen.append(el('section', { class: 'today-state' }, [
+      iconNode(icon),
+      el('h2', { text: title }),
+      day.state === 'unplanned' && el('button', {
+        type: 'button', class: 'today-quiet-button', 'data-no-swipe': '', text: 'Выбрать дела',
+        onclick: () => openTodayPicker(day.active, today),
+      }),
+      day.state === 'complete' && el('p', {
+        text: day.completed.length === 1 ? '1 из 1 дела выполнено' :
+          `${day.completed.length} из ${day.completed.length} дел выполнены`,
+      }),
+    ]));
   }
 
-  // Fresh section — compact rows (icon + text + check circle)
-  if (fresh.length) {
-    screen.append(
-      el('div', { class: 'today-section-label', text: 'СВЕЖИЕ · СЕГОДНЯ' }),
-      el('div', { class: 'fresh-list' }, fresh.map(t => freshRowNode(t, tracksById))),
-    );
+  if (day.overdue.length) {
+    const review = todayActionRow('clock', `Просрочено ${day.overdue.length}`, 'Разобрать',
+      () => openTodayReview(day.overdue, today));
+    review.classList.add('today-overdue');
+    screen.append(review);
   }
 
-  // Empty state
-  if (stuck.length === 0 && fresh.length === 0) {
-    screen.append(el('div', { class: 'empty', text: 'На сегодня ничего. Отдыхай.' }));
-  }
-
-  page.appendChild(screen);
+  page.dataset.date = today;
+  page.replaceChildren(screen);
   renderLucide();
 }
+
+let todayRolloverTimer;
+function updateTodayAtRollover() {
+  clearTimeout(todayRolloverTimer);
+  const now = new Date();
+  const today = isoFromDate(now);
+  const oldDialog = document.querySelector('dialog.today-dialog[open]');
+  if (oldDialog && oldDialog.dataset.date !== today) oldDialog.close();
+  const page = document.querySelector('.page-today');
+  if (page?.dataset.date && page.dataset.date !== today) {
+    pagesDirty[0] = true;
+    if (currentPage === 0) renderPage(0).catch(showError);
+  }
+  const midnight = new Date(now);
+  midnight.setHours(24, 0, 0, 0);
+  todayRolloverTimer = setTimeout(updateTodayAtRollover, midnight - now + 5);
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') updateTodayAtRollover();
+});
+window.addEventListener('pageshow', updateTodayAtRollover);
 
 // ---------- render: Calendar ----------
 
@@ -2063,19 +1909,20 @@ async function renderCalendar() {
   ]);
 
   // Buckets
-  const [active, allDone] = await Promise.all([listActive(), listAllDone()]);
+  const [tasks, done, tracks] = await Promise.all([listActive(), listAllDone(), listTracks()]);
+  const inactive = new Set(tracks.filter(t => t.category === 'inactive').map(t => t.id));
+  const active = tasks.filter(t => !inactive.has(t.track_id));
+  const allDone = done.filter(t => !inactive.has(t.track_id));
   const today = todayISO();
-  const now = new Date();
   const buckets = new Map();
   const ensure = iso => {
     if (!buckets.has(iso)) buckets.set(iso, { active: [], closed: [] });
     return buckets.get(iso);
   };
   for (const t of active) {
-    let bucketDate;
-    if (!t.deadline || isStuckNow(t, now)) bucketDate = today;
-    else bucketDate = t.deadline;
-    ensure(bucketDate).active.push(t);
+    for (const date of new Set([t.deadline, t.planned_for])) {
+      if (date) ensure(date).active.push(t);
+    }
   }
   for (const t of allDone) {
     if (!t.done_at) continue;
@@ -2299,12 +2146,13 @@ let sheetOpen = false;
 function buildDeadlineRow(initialIso, onChange) {
   // Stacked block matching the «ЗАМЕТКИ» section: caps label, then the
   // control row below as a separate sheet child (inherits the .sheet 18px gap).
-  const label = el('div', { class: 'sheet-label', text: 'ДЕДЛАЙН' });
+  const label = el('div', { class: 'sheet-label', text: 'КРАЙНИЙ СРОК' });
 
   let current = initialIso || null;
   const today = todayISO();
   const tomorrow = tomorrowISO();
 
+  const noneBtn = el('button', { type: 'button', class: 'dl-seg-btn', text: 'Без срока' });
   const todayBtn = el('button', { type: 'button', class: 'dl-seg-btn', text: 'Сегодня' });
   const tomorrowBtn = el('button', { type: 'button', class: 'dl-seg-btn', text: 'Завтра' });
 
@@ -2321,6 +2169,10 @@ function buildDeadlineRow(initialIso, onChange) {
     const isToday = current === today;
     const isTomorrow = current === tomorrow;
     const isCustom = !!current && !isToday && !isTomorrow;
+    noneBtn.classList.toggle('active', !current);
+    for (const [button, pressed] of [[noneBtn, !current], [todayBtn, isToday], [tomorrowBtn, isTomorrow]]) {
+      button.setAttribute('aria-pressed', String(pressed));
+    }
     todayBtn.classList.toggle('active', isToday);
     tomorrowBtn.classList.toggle('active', isTomorrow);
     dateCell.classList.toggle('active', isCustom);
@@ -2334,11 +2186,12 @@ function buildDeadlineRow(initialIso, onChange) {
     onChange(current);
   };
 
-  todayBtn.addEventListener('click', () => set(today));
-  tomorrowBtn.addEventListener('click', () => set(tomorrow));
+  noneBtn.addEventListener('click', () => set(null));
+  todayBtn.addEventListener('click', () => set(current === today ? null : today));
+  tomorrowBtn.addEventListener('click', () => set(current === tomorrow ? null : tomorrow));
   input.addEventListener('change', () => set(input.value || null));
 
-  const group = el('div', { class: 'dl-seg' }, [todayBtn, tomorrowBtn, dateCell]);
+  const group = el('div', { class: 'dl-seg' }, [noneBtn, todayBtn, tomorrowBtn, dateCell]);
   sync();
 
   const frag = document.createDocumentFragment();
@@ -2370,7 +2223,7 @@ function openSheet({ task, presetTrackId }) {
     text: task?.text || '',
     icon: task?.icon || DEFAULT_ICON,
     notes: task?.notes || '',
-    deadline: isEdit ? (task?.deadline || null) : tomorrowISO(),
+    deadline: task?.deadline || null,
     track_id: task?.track_id ?? (presetTrackId ?? null),
   };
 
@@ -2597,7 +2450,7 @@ function openSheet({ task, presetTrackId }) {
       onDelete: async () => {
         sheetOpen = false;
         try {
-          await db.tasks.update(task.id, { deleted_at: Date.now() });
+          await deleteTaskWithUndo(task.id);
         } catch (e) {
           if (isIdbDisconnectError(e)) await recoverDb();
           else showError(e);
@@ -3344,19 +3197,94 @@ async function closeTrackSheet(backdrop, { commit, skipCommit } = {}) {
 
 // ---------- settings ----------
 
-async function readVersion() {
-  try {
-    if (!('caches' in window)) return '?';
-    const keys = await caches.keys();
-    const c = keys.find(k => k.startsWith('tasks-v'));
-    if (!c) return '?';
-    return c.replace('tasks-v', '').replace('-', '.');
-  } catch {
-    return '?';
+let settingsOpen = false;
+async function openDeadlineReview() {
+  if (document.querySelector('.deadline-review')) return;
+  const [records, tracks] = await Promise.all([listActive(), listTracks()]);
+  const candidates = records.filter(task => task.deadline === '2026-10-31');
+  const trackNames = new Map(tracks.map(track => [track.id, track.name]));
+  const selected = new Set();
+  const heading = 'deadline-review-title';
+  const dialog = openTodayDialog('today-picker deadline-review', todayISO(), heading, []);
+  let busy = false;
+  const footerButton = (text, action) => el('button', {
+    type: 'button', class: 'sheet-finish', text, onclick: action,
+  });
+  const quietButton = (text, action) => el('button', {
+    type: 'button', class: 'today-quiet-button', text, onclick: action,
+  });
+
+  function showSelection(changed) {
+    const next = footerButton('Продолжить · 0', showConfirmation);
+    next.disabled = true;
+    const rows = candidates.map(task => taskChoiceRow(task, trackNames.get(task.track_id) || 'Без трека',
+      selected.has(task.id), checked => {
+        if (checked) selected.add(task.id);
+        else selected.delete(task.id);
+        next.textContent = 'Продолжить · ' + selected.size;
+        next.disabled = !selected.size;
+      }));
+    next.textContent = 'Продолжить · ' + selected.size;
+    next.disabled = !selected.size;
+    const result = changed == null ? null : el('div', { class: 'settings-row', role: 'status' }, [
+      iconNode('circle-check'), el('span', { text: 'Снято сроков: ' + changed }),
+    ]);
+    const pageHeader = todayHeader('Сроки 31 октября', 'Отметь задачи, у которых срок был условным.', heading);
+    pageHeader.querySelector('.header-row').prepend(el('button', {
+      type: 'button', class: 'settings-back', 'aria-label': 'Выйти без сохранения',
+      onclick: () => dialog.close(),
+    }, [iconNode('arrow-left')]));
+    dialog.replaceChildren(el('div', { class: 'today-picker-body' }, [
+      pageHeader, el('div', { class: 'today-task-list' }, rows), result,
+    ]), el('div', { class: 'today-picker-footer' }, [
+      candidates.length ? next : quietButton('Закрыть', () => dialog.close()),
+    ]));
+    renderLucide();
   }
+
+  function showConfirmation() {
+    if (!selected.size || document.querySelector('.deadline-confirm')) return;
+    const ids = [...selected];
+    const names = candidates.filter(task => selected.has(task.id));
+    const confirm = footerButton('Снять срок · ' + ids.length, async () => {
+      if (busy) return;
+      busy = true;
+      confirm.disabled = true;
+      try {
+        const changed = await clearReviewedDeadlines(ids);
+        const remaining = await listActive();
+        candidates.splice(0, candidates.length, ...remaining.filter(task => task.deadline === '2026-10-31'));
+        selected.clear();
+        confirmation.close();
+        showSelection(changed);
+        await renderMain();
+      } catch (e) {
+        confirm.disabled = false;
+        showError(e);
+      } finally {
+        busy = false;
+      }
+    });
+    const sheet = el('div', { class: 'sheet today-review-sheet' }, [
+      el('div', { class: 'sheet-handle' }),
+      el('h2', { id: 'deadline-confirm-title', class: 'sheet-title', text: 'Снять срок у выбранных задач?' }),
+      el('span', { class: 'today-review-position', text: '31 октября 2026' }),
+      el('div', { class: 'today-task-list' }, names.map(task =>
+        settingsRow({ icon: task.icon || DEFAULT_ICON, label: task.text }))),
+      confirm, quietButton('Вернуться к выбору', () => { if (!busy) confirmation.close(); }),
+    ]);
+    const confirmation = openTodayDialog('sheet-backdrop deadline-confirm', todayISO(), 'deadline-confirm-title', [sheet]);
+    const close = () => { if (!busy) confirmation.close(); };
+    attachSheetSwipeDown(sheet, close);
+    confirmation.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
+    confirmation.addEventListener('click', event => { if (event.target === confirmation) close(); });
+    requestAnimationFrame(() => confirmation.classList.add('open'));
+  }
+
+  dialog.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
+  showSelection();
 }
 
-let settingsOpen = false;
 function openSettings() {
   if (settingsOpen) return;
   settingsOpen = true;
@@ -3394,8 +3322,11 @@ function openSettings() {
   content.appendChild(dataSec);
 
   // Section: WIKI
-  const wikiSec = settingsSection('WIKI');
+  const wikiSec = settingsSection('СИНХРОНИЗАЦИЯ');
   const wikiCard = settingsCard();
+  const status = el('div', { class: 'wiki-sync-status', role: 'status' });
+  wikiSec.appendChild(status);
+  renderWikiStatus(status);
   const tokenRow = settingsRow({
     icon: 'key-round',
     label: 'GitHub токен',
@@ -3409,6 +3340,7 @@ function openSettings() {
   wikiCard.appendChild(tokenRow);
   wikiCard.appendChild(settingsDivider());
   const repoRow = settingsRow({
+    wrapValue: true,
     icon: 'database',
     label: 'Репозиторий',
     rightText: getWikiRepo(),
@@ -3428,6 +3360,7 @@ function openSettings() {
   wikiCard.appendChild(repoRow);
   wikiCard.appendChild(settingsDivider());
   const pathRow = settingsRow({
+    wrapValue: true,
     icon: 'file-json',
     label: 'Путь к файлу',
     rightText: getWikiFeedPath(),
@@ -3466,14 +3399,18 @@ function openSettings() {
   };
   syncRow = settingsRow({
     icon: 'refresh-cw',
-    label: 'Синк с вики',
+    label: 'Синхронизировать',
     chevron: true,
     onClick: handleSyncClick,
   });
   wikiCard.appendChild(syncRow);
   wikiSec.appendChild(wikiCard);
-  wikiSec.appendChild(el('div', { class: 'settings-hint', text: 'Двусторонняя синхронизация с daily/daily-tasks.md в вики через GitHub API. Last-write-wins по updated_at.' }));
+  wikiSec.appendChild(el('div', { class: 'settings-hint', text: 'Приложение обменивается задачами с приватным фидом. Вики показывает их копию.' }));
   content.appendChild(wikiSec);
+  const reviewCard = settingsCard();
+  reviewCard.append(settingsRow({ icon: 'calendar-days', label: 'Сроки 31 октября',
+    rightText: 'Разобрать', chevron: true, onClick: () => openDeadlineReview().catch(showError) }));
+  dataSec.insertBefore(reviewCard, dataSec.lastElementChild);
 
   // Section: ВНЕШНИЙ ВИД
   const themeSec = settingsSection('ВНЕШНИЙ ВИД');
@@ -3489,7 +3426,7 @@ function openSettings() {
   let catOrderRow;
   catOrderRow = settingsRow({
     icon: 'arrow-up-down',
-    label: 'Сверху на «Сегодня»',
+    label: 'Порядок в «Задачах»',
     rightText: workFirst() ? 'Работа' : 'Личное',
     onClick: () => {
       localStorage.setItem('tasks_work_first', workFirst() ? '0' : '1');
@@ -3500,13 +3437,13 @@ function openSettings() {
   });
   themeCard.appendChild(catOrderRow);
   themeSec.appendChild(themeCard);
-  themeSec.appendChild(el('div', { class: 'settings-hint', text: 'Какая категория показывается выше на экране «Сегодня».' }));
+  themeSec.appendChild(el('div', { class: 'settings-hint', text: 'Какая категория задач показывается первой.' }));
   content.appendChild(themeSec);
 
   // Section: О ПРИЛОЖЕНИИ
   const aboutSec = settingsSection('О ПРИЛОЖЕНИИ');
   const aboutCard = settingsCard();
-  const versionRow = settingsRow({ label: 'Версия', rightText: '…' });
+  const versionRow = settingsRow({ label: 'Версия', rightText: TASKS_VERSION });
   aboutCard.appendChild(versionRow);
   aboutSec.appendChild(aboutCard);
   content.appendChild(aboutSec);
@@ -3516,11 +3453,6 @@ function openSettings() {
   document.body.appendChild(overlay);
   renderLucide();
   requestAnimationFrame(() => overlay.classList.add('open'));
-
-  readVersion().then(v => {
-    const right = versionRow.querySelector('.settings-row-right');
-    if (right) right.textContent = v;
-  });
 
   attachSettingsSwipeBack(overlay);
 }
@@ -3594,6 +3526,7 @@ function attachSettingsSwipeBack(overlay) {
 function closeSettings(overlay) {
   if (!settingsOpen) return;
   settingsOpen = false;
+  renderWikiAuthNotice();
   overlay.classList.remove('open');
   setTimeout(() => overlay.remove(), 240);
 }
@@ -3612,7 +3545,7 @@ function settingsDivider() {
   return el('div', { class: 'settings-row-divider' });
 }
 
-function settingsRow({ icon, label, rightText, chevron, onClick }) {
+function settingsRow({ icon, label, rightText, chevron, onClick, wrapValue = false }) {
   const right = el('div', { class: 'settings-row-right-wrap' });
   if (rightText !== undefined) {
     right.append(el('span', { class: 'settings-row-right', text: rightText }));
@@ -3624,7 +3557,7 @@ function settingsRow({ icon, label, rightText, chevron, onClick }) {
   }
   return el(onClick ? 'button' : 'div', {
     type: onClick ? 'button' : undefined,
-    class: 'settings-row',
+    class: wrapValue ? 'settings-row settings-row-wrap-value' : 'settings-row',
     onclick: onClick || undefined,
   }, [
     el('div', { class: 'settings-row-left' }, [
@@ -4029,7 +3962,7 @@ function base64ToUtf8(b64) {
 function feedToLocal(fe, trackByName) {
   const track = fe.track_name ? trackByName.get(fe.track_name) : null;
   return {
-    icon: matchIcons(fe.text, 1)[0]?.name || DEFAULT_ICON,
+    icon: fe.icon || matchIcons(fe.text, 1)[0]?.name || DEFAULT_ICON,
     text: fe.text,
     notes: fe.notes || '',
     deadline: fe.deadline || null,
@@ -4037,13 +3970,15 @@ function feedToLocal(fe, trackByName) {
     created_at: isoDateToMs(fe.created_at) || Date.now(),
     done_at: isoDateToMs(fe.done_at) || 0,
     deleted_at: isoDateToMs(fe.deleted_at) || 0,
-    blocker: null,
+    blocker: fe.blocker || null,
+    planned_for: fe.planned_for || null,
+    planned_order: fe.planned_order ?? null,
     // Локация (vasilievo/kazan/null) — ставится с вики-стороны, приложение
     // её пока не редактирует, но обязано пронести без потерь через sync
     // (см. localToFeed ниже), иначе следующий пуш с телефона её стирает.
     location: fe.location || null,
     external_id: fe.id,
-    updated_at: fe.updated_at || Date.now(),
+    updated_at: fe.updated_at ?? 0,
   };
 }
 
@@ -4052,6 +3987,12 @@ function feedToLocalPatch(fe, trackByName) {
   const track = fe.track_name ? trackByName.get(fe.track_name) : null;
   return {
     text: fe.text,
+    // Older wiki writers omitted these fields. Preserve an existing local
+    // choice on import; an explicit null from a new writer clears it.
+    ...('icon' in fe ? { icon: fe.icon || matchIcons(fe.text, 1)[0]?.name || DEFAULT_ICON } : {}),
+    ...('blocker' in fe ? { blocker: fe.blocker || null } : {}),
+    planned_for: fe.planned_for || null,
+    planned_order: fe.planned_order ?? null,
     notes: fe.notes || '',
     deadline: fe.deadline || null,
     track_id: track ? track.id : null,
@@ -4059,7 +4000,7 @@ function feedToLocalPatch(fe, trackByName) {
     deleted_at: isoDateToMs(fe.deleted_at) || 0,
     location: fe.location || null,
     external_id: fe.id,
-    updated_at: fe.updated_at || Date.now(),
+    updated_at: fe.updated_at ?? 0,
   };
 }
 
@@ -4071,6 +4012,10 @@ function localToFeed(lo, tracksById) {
     text: lo.text,
     track_name: track ? track.name : null,
     deadline: lo.deadline || null,
+    planned_for: lo.planned_for || null,
+    planned_order: lo.planned_order ?? null,
+    blocker: lo.blocker || null,
+    icon: lo.icon || null,
     location: lo.location || null,
     created_at: msToIsoDate(lo.created_at) || msToIsoDate(Date.now()),
     done_at: msToIsoDate(lo.done_at) || null,
@@ -4113,7 +4058,7 @@ function feedToLocalTrack(ft, ext, now) {
     created_at: now,
     last_used_at: now,
     external_id: ext,
-    updated_at: ft.updated_at || now,
+    updated_at: ft.updated_at ?? 0,
   };
 }
 
@@ -4123,12 +4068,75 @@ async function sha1Hex12(s) {
   return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 12);
 }
 
-async function syncWithWiki({ quiet = false } = {}) {
-  const reportError = quiet ? (e) => console.warn('sync:', e) : showError;
+// UI can read this state after a manual or background attempt.
+function wikiAuthErrorLabel(status) {
+  return status === 401 ? 'Токен отклонён · 401' : 'Доступ ограничен · 403';
+}
+
+function renderWikiAuthNotice() {
+  const previous = document.querySelector('.wiki-auth-notice');
+  if (settingsOpen || !wikiSyncState.authError) {
+    previous?.remove();
+    return;
+  }
+  const title = wikiAuthErrorLabel(wikiSyncState.authError);
+  if (previous) {
+    previous.querySelector('.snackbar-label').textContent = title;
+    return;
+  }
+  const settings = el('button', {
+    type: 'button', class: 'snackbar-action', text: 'Настройки',
+    onclick: () => {
+      openSettings();
+      document.querySelector('.wiki-sync-status')?.closest('.settings-section')?.scrollIntoView({ block: 'start' });
+    },
+  });
+  document.body.appendChild(el('div', { class: 'wiki-auth-notice snackbar open', role: 'status' }, [
+    iconNode('circle-alert'), el('span', { class: 'snackbar-label', text: title }), settings,
+  ]));
+  renderLucide();
+}
+
+function renderWikiStatus(node = document.querySelector('.wiki-sync-status')) {
+  renderWikiAuthNotice();
+  if (!node) return;
+  const { phase, status, checkedAt } = wikiSyncState;
+  let title = 'Синхронизация';
+  let hint = getWikiToken() ? 'Проверка ещё не выполнялась.' : 'Укажи токен GitHub для обмена.';
+  if (!navigator.onLine || phase === 'offline') {
+    title = 'Нет сети';
+    hint = 'Изменения сохранены на устройстве. Отправим их при подключении.';
+  } else if (phase === 'syncing') {
+    title = 'Синхронизация…';
+    hint = 'Проверяем изменения на устройстве и в фиде.';
+  } else if (phase === 'ok') {
+    title = 'Синхронизировано';
+    hint = 'Последняя проверка: ' + new Date(checkedAt).toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' });
+  } else if (phase === 'error') {
+    title = status === 401 || status === 403 ? wikiAuthErrorLabel(status) : 'Обмен не завершён';
+    hint = status === 401 ? 'Обнови токен GitHub и повтори обмен.' :
+      status === 403 ? 'Проверь права токена на запись и ограничения GitHub.' : 'Проверь подключение и повтори обмен.';
+  }
+  node.replaceChildren(settingsRow({ icon: 'refresh-cw', label: title }), el('div', { class: 'settings-hint', text: hint }));
+  renderLucide();
+}
+
+const wikiSyncState = { phase: 'idle', status: null, authError: null, checkedAt: 0 };
+
+async function exchangeWithWiki({ quiet = false } = {}) {
+  function reportError(error) {
+    wikiSyncState.phase = navigator.onLine === false ? 'offline' : 'error';
+    wikiSyncState.status = error.status || null;
+    if (error.status === 401 || error.status === 403) wikiSyncState.authError = error.status;
+    renderWikiStatus();
+    return false;
+  }
+  function httpError(method, response) {
+    return Object.assign(new Error(method + ' feed: ' + response.status), { status: response.status });
+  }
   const pat = getWikiToken();
   if (!pat) {
-    reportError(new Error('Сначала задай GitHub токен в Settings → WIKI'));
-    return;
+    return reportError(new Error('Сначала задай GitHub токен в Settings → WIKI'));
   }
   const apiUrl = `https://api.github.com/repos/${getWikiRepo()}/contents/${getWikiFeedPath()}`;
   const authHeaders = {
@@ -4146,21 +4154,27 @@ async function syncWithWiki({ quiet = false } = {}) {
   async function attempt() {
     let getRes;
     try {
-      getRes = await fetch(apiUrl, { headers: authHeaders });
+      getRes = await fetch(apiUrl, { headers: authHeaders, cache: 'no-store' });
     } catch (e) {
       return { error: new Error('Сеть: ' + e.message) };
     }
-    if (!getRes.ok) {
-      return { error: new Error(`GET feed: ${getRes.status} ${getRes.statusText}`) };
+    const missing = getRes.status === 404;
+    let feed = { schema: 1, tasks: [], tracks: [] };
+    let feedSha;
+    if (!missing) {
+      if (!getRes.ok) return { error: httpError('GET', getRes) };
+      try {
+        const meta = await getRes.json();
+        feed = JSON.parse(base64ToUtf8(meta.content));
+        feedSha = meta.sha;
+        if (!feedSha || !Array.isArray(feed?.tasks) ||
+            (feed.tracks != null && !Array.isArray(feed.tracks))) {
+          throw new Error('Неполные данные');
+        }
+      } catch (e) {
+        return { error: new Error('Неверный JSON фида: ' + e.message) };
+      }
     }
-    const meta = await getRes.json();
-    let feed;
-    try {
-      feed = JSON.parse(base64ToUtf8(meta.content));
-    } catch (e) {
-      return { error: new Error('Неверный JSON фида: ' + e.message) };
-    }
-    const feedSha = meta.sha;
 
     // Load local raw (no isLive filter — we sync tombstones too)
     const [localTasks, localTracks] = await Promise.all([
@@ -4178,6 +4192,8 @@ async function syncWithWiki({ quiet = false } = {}) {
     // upgrade lines the two sides up without duplicates.
     // Idempotent across 409 retries: localTracks is re-read each attempt.
     const backfilledTrackIds = new Set();
+    const trackVersions = new Map(localTracks.map(t => [t.id, t.updated_at]));
+    const taskVersions = new Map(localTasks.map(t => [t.id, t.updated_at]));
     for (const t of localTracks) {
       if (!t.external_id && t.name) {
         t.external_id = await sha1Hex12(t.name);
@@ -4205,7 +4221,7 @@ async function syncWithWiki({ quiet = false } = {}) {
         feedTracksOut.push(feedTrackNormalized(ft, ext));
         continue;
       }
-      const lu = lo.updated_at || lo.created_at || 0;
+      const lu = lo.updated_at ?? lo.created_at ?? 0;
       const fu = ft.updated_at || 0;
       if (fu > lu) {
         tracksDown++;
@@ -4227,7 +4243,7 @@ async function syncWithWiki({ quiet = false } = {}) {
         feedTracksOut.push(feedTrackNormalized(ft, ext));
       } else {
         if (lu > fu) tracksUp++;
-        feedTracksOut.push(localToFeedTrack(lo));
+        feedTracksOut.push(lu > fu ? { ...ft, ...localToFeedTrack(lo) } : ft);
         // Persist a freshly derived external_id (pre-v5 row) without touching
         // updated_at, so the backfill isn't mistaken for an edit.
         if (backfilledTrackIds.has(lo.id)) {
@@ -4245,32 +4261,48 @@ async function syncWithWiki({ quiet = false } = {}) {
       if (!lo.external_id || seenTrackExt.has(lo.external_id)) continue;
       tracksUp++;
       feedTracksOut.push(localToFeedTrack(lo));
+      if (backfilledTrackIds.has(lo.id)) {
+        trackOps.push({ kind: 'update', id: lo.id, patch: { external_id: lo.external_id, updated_at: lo.updated_at || lo.created_at || 0 } });
+      }
+    }
+
+    async function importRows(table, ops, versions) {
+      if (!ops.length) return;
+      await db.transaction('rw', table, async tx => {
+        tx.wikiImport = true;
+        for (const op of ops) {
+          const incoming = op.track || op.task;
+          if (op.kind === 'add') {
+            if (await table.where('external_id').equals(incoming.external_id).first()) {
+              pendingSync = true;
+            } else {
+              await table.add(incoming);
+            }
+          } else {
+            const current = await table.get(op.id);
+            if (current && current.updated_at === versions.get(op.id)) {
+              await table.update(op.id, op.patch);
+            } else {
+              pendingSync = true;
+            }
+          }
+        }
+      });
     }
 
     if (trackOps.length) {
-      syncWriting = true;
-      try {
-        await db.transaction('rw', db.tracks, async () => {
-          for (const op of trackOps) {
-            if (op.kind === 'add') await db.tracks.add(op.track);
-            else await db.tracks.update(op.id, op.patch);
-          }
-        });
-      } catch (e) {
-        if (isIdbDisconnectError(e)) { await recoverDb(); return { aborted: true }; }
-        return { error: e };
-      } finally {
-        syncWriting = false;
-      }
+      await importRows(db.tracks, trackOps, trackVersions);
       const refreshed = await db.tracks.toArray();
       tracksByName = new Map(refreshed.map(t => [t.name, t]));
       tracksById = new Map(refreshed.map(t => [t.id, t]));
     }
 
     // Stamp external_id on any local task missing one (legacy v3 record).
+    const backfilledTasks = new Set();
     for (const t of localTasks) {
       if (!t.external_id && t.text) {
         t.external_id = await sha1Hex12(t.text);
+        backfilledTasks.add(t.id);
       }
     }
 
@@ -4293,7 +4325,7 @@ async function syncWithWiki({ quiet = false } = {}) {
         feedTasksOut.push(fe);
         continue;
       }
-      const lu = lo.updated_at || lo.created_at || 0;
+      const lu = lo.updated_at ?? lo.created_at ?? 0;
       const fu = fe.updated_at || 0;
       if (fu > lu) {
         downloaded++;
@@ -4301,9 +4333,12 @@ async function syncWithWiki({ quiet = false } = {}) {
         feedTasksOut.push(fe);
       } else if (lu > fu) {
         uploaded++;
-        feedTasksOut.push(localToFeed(lo, tracksById));
+        feedTasksOut.push({ ...fe, ...localToFeed(lo, tracksById) });
       } else {
         feedTasksOut.push(fe);
+      }
+      if (backfilledTasks.has(lo.id) && fu <= lu) {
+        localOps.push({ kind: 'update', id: lo.id, patch: { external_id: lo.external_id, updated_at: lu } });
       }
     }
 
@@ -4313,7 +4348,7 @@ async function syncWithWiki({ quiet = false } = {}) {
       if (seenExt.has(lo.external_id)) continue;
       uploaded++;
       feedTasksOut.push(localToFeed(lo, tracksById));
-      if (lo.external_id) {
+      if (backfilledTasks.has(lo.id)) {
         localOps.push({
           kind: 'update',
           id: lo.id,
@@ -4322,26 +4357,11 @@ async function syncWithWiki({ quiet = false } = {}) {
       }
     }
 
-    // Apply local ops. syncWriting suppresses the mutation hooks' push-scheduling
-    // so these inbound writes don't bounce back as a fresh outbound sync.
-    syncWriting = true;
-    try {
-      await db.transaction('rw', db.tasks, async () => {
-        for (const op of localOps) {
-          if (op.kind === 'add') await db.tasks.add(op.task);
-          else await db.tasks.update(op.id, op.patch);
-        }
-      });
-    } catch (e) {
-      if (isIdbDisconnectError(e)) { await recoverDb(); return { aborted: true }; }
-      return { error: e };
-    } finally {
-      syncWriting = false;
-    }
+    await importRows(db.tasks, localOps, taskVersions);
 
     // Build new feed payload
     const newFeed = {
-      schema: 1,
+      ...feed,
       generated_at: new Date().toISOString().slice(0, 10),
       tasks: feedTasksOut,
       // Built by the LWW merge above: inbound entries kept as-is, locally-newer
@@ -4351,12 +4371,12 @@ async function syncWithWiki({ quiet = false } = {}) {
     };
 
     // PUT updated feed (only if anything changed)
-    const changed = uploaded > 0 || added > 0 || downloaded > 0 || tracksUp > 0 || tracksDown > 0;
+    const changed = uploaded > 0 || tracksUp > 0;
     if (changed) {
       const putBody = {
         message: 'PWA sync',
         content: utf8ToBase64(JSON.stringify(newFeed, null, 2) + '\n'),
-        sha: feedSha,
+        ...(feedSha ? { sha: feedSha } : {}),
       };
       let putRes;
       try {
@@ -4368,10 +4388,9 @@ async function syncWithWiki({ quiet = false } = {}) {
       } catch (e) {
         return { error: new Error('Сеть PUT: ' + e.message) };
       }
-      if (putRes.status === 409) return { conflict: true };
+      if (putRes.status === 409 || (missing && putRes.status === 422)) return { conflict: true };
       if (!putRes.ok) {
-        const text = await putRes.text().catch(() => '');
-        return { error: new Error(`PUT feed: ${putRes.status} ${putRes.statusText} ${text}`) };
+        return { error: httpError('PUT', putRes) };
       }
     }
 
@@ -4387,11 +4406,9 @@ async function syncWithWiki({ quiet = false } = {}) {
     result = await attempt();
     if (!result.conflict) break;
   }
-  if (result.aborted) return; // recoverDb already surfaced a banner
-  if (result.error) { reportError(result.error); return; }
+  if (result.error) return reportError(result.error);
   if (result.conflict) {
-    reportError(new Error('Синк: конфликт версий фида, попробуй ещё раз'));
-    return;
+    return reportError(new Error('Синк: конфликт версий фида, попробуй ещё раз'));
   }
 
   await renderMain();
@@ -4404,11 +4421,12 @@ async function syncWithWiki({ quiet = false } = {}) {
   // Quiet auto-sync (cold-start): show banner only if something actually
   // changed — silent on no-op syncs to avoid a "ничего не изменилось"
   // banner on every app open.
-  if (quiet && !parts.length) return;
+  if (quiet && !parts.length) return true;
   showBanner(
     parts.length ? `Синк: ${parts.join(' ')}` : 'Синк: всё в одном состоянии',
     { variant: 'ok', autoHide: 5000 },
   );
+  return true;
 }
 
 // ---------- auto-sync triggers (event-driven, no polling) ----------
@@ -4424,24 +4442,43 @@ async function syncWithWiki({ quiet = false } = {}) {
 const SYNC_PULL_THROTTLE_MS = 45 * 1000; // skip foreground pulls within 45s of last sync
 const PUSH_DEBOUNCE_MS = 4000;           // coalesce a burst of edits into one push
 let lastSyncAt = 0;
-let syncInFlight = false;
+let syncInFlight = null;
+let pendingSync = false;
 let pushDebounceTimer = null;
 
-// Best-effort quiet sync. Silent on errors and no-op syncs. Coalesced via
-// syncInFlight so two triggers landing together don't double-fire.
+function syncWithWiki({ quiet = false } = {}) {
+  if (syncInFlight) {
+    pendingSync = true;
+    return syncInFlight;
+  }
+  syncInFlight = (async () => {
+    do {
+      pendingSync = false;
+      wikiSyncState.phase = 'syncing';
+      wikiSyncState.status = null;
+      renderWikiStatus();
+      try {
+        if (!await exchangeWithWiki({ quiet })) break;
+        lastSyncAt = Date.now();
+        Object.assign(wikiSyncState, { phase: 'ok', authError: null, checkedAt: lastSyncAt });
+      } catch (error) {
+        wikiSyncState.phase = 'error';
+        if (isIdbDisconnectError(error)) await recoverDb();
+        else if (!quiet) showError(error);
+        break;
+      }
+    } while (pendingSync);
+  })().finally(() => { syncInFlight = null; renderWikiStatus(); });
+  return syncInFlight;
+}
+
 async function autoSync(reason) {
   if (!getWikiToken()) return;
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-  if (syncInFlight) return;
-  syncInFlight = true;
-  try {
-    await syncWithWiki({ quiet: true });
-    lastSyncAt = Date.now();
-  } catch (e) {
-    console.warn(`auto-sync (${reason}) failed:`, e);
-  } finally {
-    syncInFlight = false;
+  if (navigator.onLine === false) {
+    wikiSyncState.phase = 'offline';
+    return;
   }
+  await syncWithWiki({ quiet: true });
 }
 
 // Pull trigger, throttled — foreground / pageshow / online.
@@ -4472,6 +4509,7 @@ document.addEventListener('visibilitychange', () => {
 });
 window.addEventListener('pageshow', () => autoSyncPull('pageshow'));
 window.addEventListener('online', () => autoSync('online'));
+window.addEventListener('offline', () => { wikiSyncState.phase = 'offline'; renderWikiStatus(); });
 
 // Same visual pattern as openWikiTokenSheet (plain text, not password) —
 // used for the repo/path overrides. Saving an empty value clears the
@@ -4571,6 +4609,7 @@ async function boot(retry = 0) {
     showError(e);
     return;
   }
+  if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
   // Fire-and-forget: pull latest feed from wiki after first paint.
   autoSyncOnBoot();
 }

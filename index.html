@@ -13,7 +13,7 @@
     (function () {
       function setH() {
         var measured = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 0;
-        var screenH = (window.screen && window.screen.height) || 0;
+        var screenH = navigator.standalone === true ? window.screen.height : 0;
         var h = Math.max(measured, screenH);
         document.documentElement.style.setProperty('--app-height', h + 'px');
       }
@@ -33,6 +33,7 @@
       // fixed elements (the tab bar) anchor to the correct bottom edge from
       // the first paint a human will see.
       function nudgeScroll() {
+        if (navigator.standalone !== true) return;
         var prev = document.body.style.minHeight;
         document.body.style.minHeight = '200vh';
         window.scrollTo(0, 1);
@@ -57,9 +58,11 @@
   <link rel="apple-touch-icon" href="icons/icon-180.png">
   <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="today.css">
   <script src="vendor/dexie-4.0.8.min.js" defer></script>
   <script src="vendor/lucide-0.469.0.min.js" defer></script>
   <script src="config/icons.js" defer></script>
+  <script src="version.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -67,8 +70,8 @@
   <div id="app"></div>
   <script>
     if ('serviceWorker' in navigator) {
-      window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
-      // When a new SW takes over (after we bumped CACHE in sw.js), the rendered
+      window.addEventListener('load', () => navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => {}));
+      // When a new SW takes over (after we bump version.js), the rendered
       // page is still using the OLD cached assets — clientsClaim doesn't
       // re-fetch them. Reload once on controller change so the new style.css
       // / app.js / index.html actually render. Guard against reload loops.

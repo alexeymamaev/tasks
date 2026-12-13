@@ -1,8 +1,11 @@
-const CACHE = 'tasks-v1-138';
+importScripts('version.js');
+const CACHE = 'tasks-v' + TASKS_VERSION.replace('.', '-');
 const ASSETS = [
   './',
   'index.html',
+  'version.js',
   'style.css',
+  'today.css',
   'app.js',
   'config/icons.js',
   'manifest.json',

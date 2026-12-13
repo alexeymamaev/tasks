@@ -226,6 +226,21 @@ body {
   margin-top: auto;
 }
 
+/* Keep the capsule and its four hit targets left of the independent add button. */
+@media (max-width: 480px) {
+  .tabbar-capsule {
+    right: 84px;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: clamp(0px, 1vw, 5px);
+    padding-inline: clamp(4px, 1.4vw, 8px);
+  }
+  .tabbar-tab, .tabbar-tab.active {
+    min-width: 0;
+    padding-inline: 0;
+  }
+}
+
 /* ---------- header ---------- */
 
 .header {
@@ -879,8 +894,9 @@ body {
 .track-chip-input input::placeholder { color: var(--text-muted); }
 
 .dl-seg {
-  display: flex;
-  gap: 8px;
+  display: grid;
+  grid-template-columns: max-content max-content max-content minmax(0, 1fr);
+  gap: clamp(4px, 1.8vw, 8px);
 }
 .dl-seg-btn {
   flex: 1 1 0;
@@ -890,7 +906,7 @@ body {
   background: var(--sheet-control);
   color: var(--text);
   font: 500 15px -apple-system, system-ui, sans-serif;
-  padding: 12px 8px;
+  padding: 12px clamp(4px, 1.8vw, 8px);
   border-radius: 14px;
   text-align: center;
   white-space: nowrap;
@@ -899,6 +915,11 @@ body {
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
   transition: background 160ms ease, color 160ms ease, transform 120ms ease;
+}
+.dl-seg-btn:first-child { padding-inline: 10px; min-width: calc(8ch + 20px); }
+@media (max-width: 350px) {
+  .dl-seg { margin-inline: -16px; gap: 3px; }
+  .dl-seg-btn:not(:first-child) { padding-inline: 4px; }
 }
 .dl-seg-btn.active {
   background: var(--accent);
@@ -1131,6 +1152,22 @@ body {
   cursor: pointer;
 }
 .snackbar-action:active { transform: scale(0.96); }
+.wiki-auth-notice {
+  width: min(350px, calc(100vw - 24px));
+  max-width: none;
+  padding: 4px 8px 4px 12px;
+  border-radius: 14px;
+  gap: 8px;
+}
+.wiki-auth-notice > svg { width: 18px; height: 18px; color: var(--accent); flex-shrink: 0; }
+.wiki-auth-notice .snackbar-action {
+  margin-inline-start: auto;
+  min-height: 44px;
+  padding-inline: 8px;
+  color: var(--accent);
+  background: transparent;
+}
+body:has(.snackbar:not(.wiki-auth-notice)) .wiki-auth-notice { visibility: hidden; }
 
 /* ---------- status pill (sync result, DB reconnect) ---------- */
 /* Floats above the tabbar like .snackbar, parked higher so the two don't
@@ -2289,8 +2326,9 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 56px;
-  padding: 0 16px;
+  column-gap: 12px;
+  min-height: 56px;
+  padding: 8px 16px;
   background: transparent;
   border: 0;
   width: 100%;
@@ -2322,13 +2360,20 @@ div.settings-row:active { background: transparent; }
 .settings-row-right-wrap {
   display: flex;
   align-items: center;
+  flex-shrink: 0;
+  min-width: 0;
   gap: 6px;
 }
 .settings-row-right {
   font-size: 15px;
   color: var(--text-dim);
+  text-align: end;
 }
+.settings-row-wrap-value .settings-row-left { flex-shrink: 0; }
+.settings-row-wrap-value .settings-row-right-wrap { flex-shrink: 1; }
+.settings-row-wrap-value .settings-row-right { overflow-wrap: anywhere; }
 .settings-row-chevron {
+  flex-shrink: 0;
   color: var(--text-muted);
 }
 .settings-row-chevron.icon,
@@ -2569,7 +2614,8 @@ div.settings-row:active { background: transparent; }
   background: #6A4636;
   box-shadow: 0 0 0 2px var(--accent) inset;
 }
-.card.selected .select-check {
+.card.selected .select-check,
+.task-choice-input:checked + .select-check {
   background: var(--accent);
   border-color: var(--accent);
   color: #0D0A08;
@@ -2638,3 +2684,14 @@ body.selecting .tabbar-plus { display: none; }
   padding: 0;
   cursor: pointer;
 }
+
+.inactive-tasks, .wiki-sync-status {
+  margin-top: 12px;
+  border-radius: 14px;
+  background: var(--sheet-control);
+}
+.inactive-tasks > .settings-row { width: 100%; }
+.inactive-tasks button[aria-expanded="true"] .settings-row-chevron { transform: rotate(90deg); }
+.inactive-task-list { padding: 0 12px 12px; }
+.wiki-sync-status { padding: 0 0 14px; margin: 4px 0 12px; }
+.wiki-sync-status .settings-hint { padding: 0 16px; color: var(--text-dim); }
