@@ -1884,7 +1884,16 @@ function openTodayReview(tasks, today, index = 0) {
   }, { once: true });
   let mode = 'review';
   let busy = false;
+  const moved = new Set();
+  let pendingMove = null;
   const close = () => { if (!busy) dialog.close(); };
+  dialog.addEventListener('close', () => {
+    const move = pendingMove;
+    if (move) showSnackbar({ label: 'Перенесено на ' + move.dateLabel, onUndo: async () => {
+      await move.onUndo();
+      await renderMain();
+    } });
+  }, { once: true });
   attachSheetSwipeDown(sheet, close, header);
   dialog.addEventListener('click', event => { if (event.target === dialog) close(); });
   dialog.addEventListener('cancel', event => {
@@ -1899,34 +1908,66 @@ function openTodayReview(tasks, today, index = 0) {
     type: 'button', class: 'review-icon-button', 'aria-label': label, onclick: action,
   }, [iconNode(icon)]);
 
-  // Re-read the record inside the same transaction as its write. A changed deadline
-  // or blocker makes an open editor stale, including changes from another client.
-  async function apply(change, keepCard = false) {
+  async function runReviewAction(action) {
     if (busy) return;
     busy = true;
     try {
+      await action();
+    } catch (e) {
+      if (isIdbDisconnectError(e)) await recoverDb();
+      else showError(e);
+    } finally { busy = false; }
+  }
+
+  async function refreshReview(preferredId) {
+    const previous = [...tasks.slice(index + 1), ...tasks.slice(0, index + 1)];
+    const remaining = today === todayISO() ? await db.transaction('r', db.tasks, db.tracks, async () => {
+      const candidates = await db.tasks.filter(task => task.deadline && task.deadline < today).toArray();
+      const tracks = await db.tracks.toArray();
+      return composeTaskDay(candidates, tracks, today, tomorrowISO()).overdue.filter(task => !moved.has(task.id));
+    }) : [];
+    await renderMain();
+    if (!dialog.open) return;
+    if (!remaining.length) { dialog.close(); return; }
+    const remainingIds = new Set(remaining.map(task => task.id));
+    const nextId = [preferredId, ...previous.map(task => task.id)].find(id => remainingIds.has(id));
+    tasks = remaining;
+    index = nextId == null ? 0 : tasks.findIndex(task => task.id === nextId);
+    showTask();
+  }
+
+  // Re-read the record inside the same transaction as its write. A changed deadline
+  // or blocker makes an open editor stale, including changes from another client.
+  function apply(change, effect = 'close') {
+    return runReviewAction(async () => {
       const task = tasks[index];
+      const keepCard = effect === 'edit';
       const result = await db.transaction('rw', db.tasks, db.tracks, async () => {
         const live = await db.tasks.get(task.id);
         if (today !== todayISO() || !live || live.done_at || live.deleted_at || live.deadline !== task.deadline) return;
         if (keepCard && (live.blocker || '') !== (task.blocker || '')) return;
         const track = live.track_id == null ? null : await db.tracks.get(live.track_id);
         if (track?.category === 'inactive') return;
-        const notify = await change(live);
-        return { notify, live: keepCard && await db.tasks.get(live.id) };
+        const followUp = await change(live);
+        return { followUp, live: keepCard && await db.tasks.get(live.id) };
       });
-      if (result?.live) {
+      if (effect === 'advance') {
+        if (result) {
+          // A moved deadline may still be overdue; visit it again only in a new review or after undo.
+          moved.add(task.id);
+          pendingMove = result.followUp;
+        }
+        await refreshReview();
+      } else if (result?.live) {
         tasks[index] = result.live;
         showTask();
       } else {
+        if (result?.followUp) pendingMove = null;
         dialog.close();
         await renderMain();
-        result?.notify?.();
+        result?.followUp?.();
       }
-    } catch (e) {
-      if (isIdbDisconnectError(e)) await recoverDb();
-      else showError(e);
-    } finally { busy = false; }
+    });
   }
 
   async function takeToday(live) {
@@ -1935,24 +1976,38 @@ function openTodayReview(tasks, today, index = 0) {
     const last = selected.reduce((max, t) => Math.max(max, t.planned_order || 0), 0);
     await db.tasks.update(live.id, { planned_for: today, planned_order: last + 1 });
   }
-  function moveTo(value) {
-    if (!value || value === tasks[index].deadline) return;
-    apply(async live => {
+  function moveTo(value, task) {
+    if (task !== tasks[index] || !value || value === task.deadline) return;
+    return apply(async live => {
       await db.tasks.update(live.id, { deadline: value });
-      return () => showSnackbar({ label: todayDeadline(value, today), onUndo: async () => {
-        await db.transaction('rw', db.tasks, async () => {
-          const current = await db.tasks.get(live.id);
-          if (current && !current.deleted_at && current.deadline === value) {
+      return {
+        dateLabel: value === today ? 'сегодня' : formatDateShort(value),
+        onUndo: async () => {
+          return db.transaction('rw', db.tasks, async () => {
+            const current = await db.tasks.get(live.id);
+            if (!current || current.deleted_at || current.done_at || current.deadline !== value) return false;
             await db.tasks.update(live.id, { deadline: live.deadline });
-          }
-        });
-        await renderMain();
-      } });
+            return true;
+          });
+        },
+        taskId: live.id,
+      };
+    }, 'advance');
+  }
+  function undoOpenMove() {
+    return runReviewAction(async () => {
+      const move = pendingMove;
+      if (!move) return;
+      const currentId = tasks[index].id;
+      const restored = await move.onUndo();
+      pendingMove = null;
+      if (restored) moved.delete(move.taskId);
+      await refreshReview(restored ? move.taskId : currentId);
     });
   }
   const setBlocker = value => apply(async live => {
     await db.tasks.update(live.id, { blocker: value.trim() || null });
-  }, true);
+  }, 'edit');
 
   async function confirmSteps(live, steps) {
     const undo = await splitOverdueTask(live, steps);
@@ -1972,34 +2027,40 @@ function openTodayReview(tasks, today, index = 0) {
     const task = tasks[index];
     const days = Math.max(1, Math.round((Date.parse(today) - Date.parse(task.deadline)) / 86400000));
     const band = days === 1 ? 1 : days <= 3 ? 2 : days <= 7 ? 3 : 4;
-    const question = ['Что мешает?', 'Нужно сдвинуть срок?', 'Всё ещё актуально? Разбить на шаги?', 'Что будет, если снять её?'][band - 1];
+    const question = ['Что мешает?', 'Нужно сдвинуть срок?', 'Всё ещё актуально? Разбить на шаги?'][band - 1];
     position.textContent = (index + 1) + ' из ' + tasks.length;
     sheet.dataset.mode = mode;
     sheet.style.transform = '';
     const card = el('div', { class: 'review-card', style: { '--card-age': 'var(--age-' + band + ')' } });
-    const taskTitle = el('div', { class: 'review-card-title' }, [iconNode(task.icon || DEFAULT_ICON), el('strong', { text: task.text })]);
+    const taskIcon = el('span', { class: 'review-card-icon' }, [iconNode(task.icon || DEFAULT_ICON)]);
+    const taskTitle = el('strong', { class: 'review-card-title', text: task.text });
     const meta = el('div', { class: 'review-meta' }, [
       'Висит ' + days + ' ' + pluralizeDays(days) + '　·　', el('span', { text: todayDeadline(task.deadline, today) }),
     ]);
-    card.append(taskTitle, meta);
+    const details = el('div', { class: 'review-card-details' }, [taskIcon, taskTitle, meta]);
+    card.append(details);
     content.replaceChildren(card);
     content.scrollTop = 0;
     footer.replaceChildren();
     if (mode === 'review') {
-      taskTitle.append(iconButton('Удалить', 'trash-2', () => apply(async live => {
+      details.append(iconButton('Удалить', 'trash-2', () => apply(async live => {
         const stamp = await trashTask(live.id);
         return () => showSnackbar({ label: 'Задача удалена', onUndo: async () => {
           await restoreTask(live.id, stamp);
           await renderMain();
         } });
       })));
-      if (task.blocker) card.append(el('div', { class: 'review-blocker-chip' }, [
+      if (task.blocker) details.append(el('div', { class: 'review-blocker-chip' }, [
         button(task.blocker, 'review-chip-text', () => showTask('blocker'), 'lock-keyhole'),
         iconButton('Снять блокер', 'x', () => setBlocker('')),
       ]));
       const date = el('input', { type: 'date', class: 'stuck-seg-date-input', value: task.deadline,
-        'aria-label': 'Сдвинуть', onchange: () => moveTo(date.value) });
-      card.append(el('p', { class: 'review-question', text: question }), el('div', { class: 'stuck-segbar' }, [
+        'aria-label': 'Сдвинуть', onchange: async () => {
+          await moveTo(date.value, task);
+          if (date.isConnected) date.value = task.deadline;
+        } });
+      if (question) details.append(el('p', { class: 'review-question', text: question }));
+      card.append(el('div', { class: 'stuck-segbar' }, [
         button('Блокер', 'stuck-seg', () => showTask('blocker'), 'lock-keyhole'),
         button('Разделить', 'stuck-seg', () => showTask('split'), 'git-fork'),
         el('label', { class: 'stuck-seg stuck-seg-date' }, [iconNode('calendar'), 'Сдвинуть', date]),
@@ -2008,13 +2069,16 @@ function openTodayReview(tasks, today, index = 0) {
           return () => showUndoSnackbar(live.id);
         }), 'check'),
       ]));
+      if (pendingMove) footer.append(el('div', { class: 'review-move-notice' }, [
+        el('span', { role: 'status', text: 'Предыдущая → ' + pendingMove.dateLabel }),
+        button('Отменить', 'review-move-undo', undoOpenMove),
+      ]));
       if (task.planned_for !== today) footer.append(button('Взять на сегодня', 'sheet-finish', () => apply(takeToday), 'sun'));
-      footer.append(button('Снять срок', 'review-unset', () => apply(async live => {
+      footer.append(button('Снять срок', 'sheet-finish review-unset', () => apply(async live => {
         await db.tasks.update(live.id, { deadline: null });
       }), 'calendar-minus'));
-      if (tasks.length > 1) footer.append(button('Следующая задача', 'today-quiet-button', () => {
-        if (!busy) { index = (index + 1) % tasks.length; showTask(); }
-      }));
+      if (tasks.length > 1) footer.append(button('Следующая задача', 'today-quiet-button',
+        () => runReviewAction(() => refreshReview())));
     } else {
       const cancel = button('Отмена', 'review-cancel', () => showTask());
       if (mode === 'blocker') {
