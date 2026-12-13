@@ -290,3 +290,125 @@
 .today-picker-footer .sheet-finish {
   margin: 0;
 }
+
+/* Keep the viewport stationary while the sheet animates and the keyboard resizes it. */
+dialog.today-review {
+  bottom: auto;
+  overflow: hidden;
+  overflow: clip;
+  overscroll-behavior: none;
+}
+.today-review .today-review-sheet {
+  padding: 12px 16px max(24px, env(safe-area-inset-bottom, 0px));
+  max-height: calc(100% - env(safe-area-inset-top, 0px));
+  overflow: hidden;
+  gap: 14px;
+}
+.review-heading, .review-footer { flex: none; }
+.review-heading .sheet-header { padding: 2px 4px; }
+.review-content {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.review-card {
+  background: var(--d-card);
+  color: var(--d-text);
+  padding: 10px 14px 0;
+  border-radius: 16px;
+  overflow-wrap: anywhere;
+}
+[data-mode="review"] .review-card { box-shadow: inset 4px 0 var(--card-age); }
+.review-card-title { display: flex; align-items: center; gap: 9px; min-height: 30px; font-size: 19px; }
+.review-card-title > strong { flex: 1; min-width: 0; }
+.review-card-title > .icon, .review-card-title > svg { width: 20px; height: 20px; flex: none; }
+.review-meta { color: var(--today-secondary); font-size: 14px; line-height: 1.35; }
+[data-mode="review"] .review-meta span, .review-question { color: var(--card-age); }
+.review-question { font-size: 16px; font-weight: 500; margin: 15px 0 18px; }
+.review-card .stuck-segbar { margin-inline: -10px; }
+.review-card .stuck-seg { min-height: 48px; }
+.review-card .stuck-seg + .stuck-seg { border-inline-start: 1px solid var(--d-card-border); }
+.review-card .stuck-seg-date:focus-within { outline: 2px solid var(--accent); outline-offset: -3px; }
+.review-icon-button, .review-chip-text, .review-add, .review-cancel, .review-unset {
+  border: 0; font: inherit; color: inherit; background: transparent; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+}
+.review-icon-button { width: 44px; min-height: 44px; flex: none; color: var(--today-secondary); }
+.review-icon-button svg, .review-chip-text svg, .review-add svg, .review-unset svg { width: 17px; height: 17px; flex: none; }
+.review-card-title > button { margin: -5px -12px -5px 0; }
+.review-footer { display: flex; flex-direction: column; gap: 7px; }
+.review-footer .sheet-finish { margin: 0; min-height: 46px; }
+.review-unset, .review-cancel { background: var(--sheet-control); min-height: 46px; }
+.review-unset { border-radius: 10px; padding: 8px 14px; justify-content: flex-start; }
+.review-footer .today-quiet-button { min-height: 44px; }
+.review-blocker-chip {
+  display: inline-flex; align-items: center; max-width: 100%; margin-top: 8px;
+  border-radius: 12px; color: var(--blocker-fg); background: var(--blocker-bg);
+}
+.review-chip-text { min-width: 0; text-align: left; padding: 7px 0 7px 10px; min-height: 44px; overflow-wrap: anywhere; }
+.review-field, .review-step-heading { font-weight: 600; font-size: 15px; }
+.review-field { display: grid; gap: 8px; margin-top: 12px; }
+.review-input {
+  box-sizing: border-box; width: 100%; min-width: 0; height: 42px;
+  border: 1px solid transparent; border-radius: 11px; padding: 0 12px;
+  color: var(--text); background: var(--bg-bot); font: 400 16px/1.2 -apple-system, system-ui, sans-serif;
+}
+.review-input:focus { outline: 0; border-color: var(--accent); }
+[data-mode="blocker"] .review-card, [data-mode="split"] .review-card { padding-bottom: 12px; }
+[data-mode="blocker"] .review-footer, [data-mode="split"] .review-footer { flex-direction: row; gap: 8px; }
+.review-cancel { flex: 2; border-radius: 99px; }
+.review-cancel + .sheet-finish { flex: 3; width: auto; }
+.review-footer .sheet-finish:disabled { opacity: .45; cursor: default; }
+.review-step-heading { display: flex; justify-content: space-between; align-items: center; min-height: 40px; }
+.review-add { min-height: 44px; color: var(--accent); }
+.review-steps { display: grid; gap: 4px; }
+.review-step {
+  position: relative; display: grid; grid-template-columns: 16px minmax(0,1fr); align-items: center;
+  gap: 4px; color: var(--today-secondary); font-size: 13px; text-align: center;
+}
+.review-step > input { padding-inline-end: 38px; }
+.review-step > button { position: absolute; right: 0; }
+.review-card [hidden] { display: none; }
+
+@media (min-width: 361px) {
+  [data-mode="split"] .review-card { display: flex; flex-direction: column; }
+  .review-step-heading { display: contents; }
+  .review-steps { margin-top: 8px; }
+  .review-add { order: 1; align-self: flex-start; }
+}
+@media (max-width: 360px), (max-height: 510px) {
+  .today-review .today-review-sheet { gap: 8px; padding: 8px 12px max(10px, env(safe-area-inset-bottom, 0px)); }
+  .review-heading .sheet-handle { margin-bottom: 6px; }
+  .review-card-title { font-size: 17px; }
+  .review-meta { font-size: 13px; }
+  .review-step .review-input { height: 39px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .today-review, .today-review .sheet { transition-duration: 0s; }
+}
+.review-add-suffix { margin-inline-start: -.3em; }
+@media (max-width: 360px) { .review-add-suffix { display: none; } }
+.review-heading h2:focus { outline: none; }
+@media (max-width: 360px) {
+  .today-overdue { column-gap: 8px; }
+  .today-overdue .today-action-detail { margin-inline-end: 0; }
+}
+.today-review .today-review-sheet[data-mode="review"] {
+  padding-bottom: max(42px, calc(16px + env(safe-area-inset-bottom, 0px)));
+}
+@media (max-height: 440px) {
+  .today-review .today-review-sheet[data-mode="review"] { padding-bottom: max(8px, env(safe-area-inset-bottom, 0px)); }
+}
+
+/* On a short phone, keep the overdue entry above the floating navigation
+   for a four-task day. Longer titles can still wrap and the page can scroll. */
+@media (max-width: 360px) and (max-height: 640px) {
+  .page-today > .today-screen { padding-inline: 16px; }
+  .today-screen .today-task-section { margin-top: 16px; }
+  .today-screen .today-section-label { margin-bottom: 7px; }
+  .today-task-list { gap: 4px; }
+  .today-screen .today-task { min-height: 44px; }
+  .today-task-edit { padding-block: 4px; }
+  .today-task-copy { gap: 2px; }
+  .today-task-section + .today-overdue { margin-top: 7px; }
+}

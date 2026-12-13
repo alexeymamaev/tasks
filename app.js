@@ -1063,6 +1063,7 @@ window.addEventListener('hashchange', () => {
   if (location.hash === '#today' && pagerEl) setPage(0);
 });
 let tabbarEl = null;
+let moveTabbarLens = null;
 let plusBtnEl = null;
 
 // Dirty-tracking — invalidatePages() marks all four as needing a refresh, but
@@ -1094,10 +1095,7 @@ async function renderApp() {
   ]);
   root.appendChild(pagerEl);
 
-  // Floating tabbar (Liquid Glass capsule + coral plus button) — sits above
-  // the pager, doesn't move on swipe. Plus is shown only on Tasks/Tracks
-  // pages where adding makes sense; on read-only pages (Today/Calendar) it
-  // fades out, capsule stays put for muscle memory.
+  // The floating tabbar and the add button sit above the moving pager.
   tabbarEl = tabbarNode();
   root.appendChild(tabbarEl);
 
@@ -1120,7 +1118,7 @@ function setPage(idx, animate = true) {
   if (!animate) pagerEl.classList.add('no-anim');
   pagerEl.style.transform = `translateX(${-currentPage * PAGE_WIDTH_PCT}%)`;
   if (!animate) requestAnimationFrame(() => pagerEl.classList.remove('no-anim'));
-  updateTabbarActive();
+  updateTabbarActive(animate);
   updatePlusButton();
   // Defer destination-page render past the transform commit. Without this,
   // a dirty page rebuilds DOM on the same tick as the swipe transform,
@@ -1144,16 +1142,284 @@ const TABBAR_TABS = [
 ];
 
 function tabbarNode() {
-  const wrap = el('div', { class: 'tabbar-capsule', 'data-no-swipe': '' },
-    TABBAR_TABS.map(t => el('button', {
-      type: 'button',
-      class: 'tabbar-tab' + (t.idx === currentPage ? ' active' : ''),
-      dataset: { page: String(t.idx) },
-      onpointerdown: () => setPage(t.idx),
-    }, [iconNode(t.icon), el('span', { text: t.label })])),
-  );
-  renderLucide();
+  const tabs = TABBAR_TABS.map(t => el('button', {
+    type: 'button',
+    class: 'tabbar-tab' + (t.idx === currentPage ? ' active' : ''),
+    dataset: { page: String(t.idx) },
+    'aria-pressed': String(t.idx === currentPage),
+  }, [iconNode(t.icon), el('span', { text: t.label })]));
+  const canvas = el('canvas', { class: 'tabbar-lens', 'aria-hidden': 'true', hidden: true });
+  const wrap = el('div', {
+    class: 'tabbar-capsule', 'data-no-swipe': '', role: 'group', 'aria-label': 'Вкладки',
+  }, [...tabs, canvas]);
+  moveTabbarLens = attachTabbarLens(wrap, tabs, canvas);
   return wrap;
+}
+
+function attachTabbarLens(bar, tabs, canvas) {
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+  const draw = tabbarLensPainter(bar, tabs, canvas);
+  let selected = currentPage;
+  let position = selected;
+  let power = 0;
+  let frame = 0;
+  let holdTimer = 0;
+  let drag = null;
+
+  function paint(at, strength, stretch = 0) {
+    position = at;
+    power = strength;
+    canvas.hidden = false;
+    if (draw(at, strength, stretch)) bar.classList.add('tabbar-lensing');
+    else canvas.hidden = true;
+  }
+
+  function glide(index, animate = true, held = false) {
+    clearTimeout(holdTimer);
+    cancelAnimationFrame(frame);
+    const from = position;
+    const fromPower = power;
+    if (reduced.matches || !animate || !draw || (!held && from === index && !fromPower)) {
+      position = index;
+      power = 0;
+      canvas.hidden = true;
+      bar.classList.remove('tabbar-lensing');
+      return;
+    }
+
+    const start = performance.now();
+    function tick(now) {
+      const progress = Math.min(1, Math.max(0, (now - start) / (held && from === index ? 140 : 370)));
+      if (progress === 1) return glide(index, false);
+      const eased = progress * progress * (3 - 2 * progress);
+      const travel = Math.sin(Math.PI * progress);
+      const strength = from === index ? fromPower * (1 - eased) : Math.max(fromPower * (1 - eased), Math.min(1, travel * 1.75));
+      paint(from + (index - from) * eased, strength, Math.abs(index - from) * travel / 3);
+      frame = requestAnimationFrame(tick);
+    }
+    frame = requestAnimationFrame(tick);
+  }
+
+  function begin(id, clientX) {
+    if (drag) return false;
+    const first = tabs[0].getBoundingClientRect();
+    const last = tabs[tabs.length - 1].getBoundingClientRect();
+    drag = { id, clientX, firstCenter: first.left + first.width / 2, spacing: (last.left - first.left) / (tabs.length - 1) };
+    cancelAnimationFrame(frame);
+    if (draw && !reduced.matches) holdTimer = setTimeout(() => {
+      if (!drag) return;
+      const start = performance.now();
+      const at = Math.round(indexAt(clientX));
+      function grow(now) {
+        const strength = Math.min(1, Math.max(0, (now - start) / 140));
+        paint(at, strength);
+        if (strength < 1) frame = requestAnimationFrame(grow);
+      }
+      frame = requestAnimationFrame(grow);
+    }, 125);
+    return true;
+  }
+
+  function indexAt(clientX) {
+    return Math.min(tabs.length - 1, Math.max(0, (clientX - drag.firstCenter) / (drag.spacing || 1)));
+  }
+
+  function move(id, clientX) {
+    if (drag?.id !== id) return;
+    if (!drag.moved && Math.abs(clientX - drag.clientX) <= 3) return;
+    drag.moved = true;
+    if (reduced.matches || !draw) return;
+    clearTimeout(holdTimer);
+    cancelAnimationFrame(frame);
+    const at = indexAt(clientX);
+    frame = requestAnimationFrame(() => paint(at, 1));
+  }
+
+  function end(id, clientX) {
+    if (drag?.id !== id) return;
+    const cancelled = clientX == null;
+    const destination = cancelled ? selected : Math.round(indexAt(clientX));
+    drag = null;
+    clearTimeout(holdTimer);
+    if (cancelled) glide(selected, true, power > 0);
+    else setPage(destination);
+  }
+
+  // Touch events keep ownership on iOS in standalone mode. Mouse and pen
+  // use capture so leaving the capsule still produces a release or cancel.
+  bar.addEventListener('touchstart', e => {
+    const touch = e.changedTouches[0];
+    if (e.touches.length === 1 && begin(touch.identifier, touch.clientX)) e.preventDefault();
+  }, { passive: false });
+  bar.addEventListener('touchmove', e => {
+    for (const touch of e.changedTouches) move(touch.identifier, touch.clientX);
+  }, { passive: true });
+  bar.addEventListener('touchend', e => {
+    for (const touch of e.changedTouches) end(touch.identifier, touch.clientX);
+  });
+  bar.addEventListener('touchcancel', e => {
+    for (const touch of e.changedTouches) end(touch.identifier);
+  });
+  bar.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'touch' || e.button !== 0) return;
+    if (begin(e.pointerId, e.clientX)) bar.setPointerCapture(e.pointerId);
+  });
+  bar.addEventListener('pointermove', e => {
+    if (e.pointerType !== 'touch') move(e.pointerId, e.clientX);
+  });
+  bar.addEventListener('pointerup', e => {
+    if (e.pointerType !== 'touch') end(e.pointerId, e.clientX);
+  });
+  for (const type of ['pointercancel', 'lostpointercapture']) {
+    bar.addEventListener(type, e => {
+      if (e.pointerType !== 'touch') end(e.pointerId);
+    });
+  }
+
+  tabs.forEach((tab, index) => {
+    tab.addEventListener('click', e => {
+      if (e.detail === 0 && !drag) setPage(index);
+    });
+    tab.addEventListener('keydown', e => {
+      const targets = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: tabs.length - 1 };
+      if (targets[e.key] == null) return;
+      e.preventDefault();
+      const next = (targets[e.key] + tabs.length) % tabs.length;
+      tabs[next].focus();
+      setPage(next);
+    });
+  });
+
+  return (index, animate) => {
+    selected = index;
+    drag = null;
+    glide(index, animate, power > 0);
+  };
+}
+
+function tabbarLensPainter(bar, tabs, canvas) {
+  const output = canvas.getContext('2d');
+  const source = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+  const tile = document.createElement('canvas').getContext('2d');
+  if (!output || !source || !tile || typeof Path2D !== 'function' || !output.roundRect || !Path2D.prototype.roundRect) return null;
+  const scale = Math.min(2, window.devicePixelRatio || 1);
+  let pixels, image, warped;
+  let width = 0, height = 0, slot = 0, firstCenter = 0;
+  new ResizeObserver(() => { pixels = null; }).observe(bar);
+
+  function sampleTabs(bounds) {
+    canvas.width = source.canvas.width = Math.round(bounds.width * scale);
+    canvas.height = source.canvas.height = Math.round(bounds.height * scale);
+    output.setTransform(scale, 0, 0, scale, 0, 0);
+    source.setTransform(scale, 0, 0, scale, 0, 0);
+    const background = source.createLinearGradient(0, 6, 0, height - 6);
+    background.addColorStop(0, '#46362f');
+    background.addColorStop(1, '#291e1a');
+    source.fillStyle = background;
+    source.fillRect(0, 0, width, height);
+    for (const tab of tabs) {
+      const label = tab.querySelector('span');
+      const svg = tab.querySelector('svg');
+      if (!label || !svg) return false;
+      const iconBox = svg.getBoundingClientRect();
+      const textBox = label.getBoundingClientRect();
+      const font = getComputedStyle(label);
+      source.save();
+      source.translate(iconBox.left - bounds.left, iconBox.top - bounds.top);
+      source.scale(iconBox.width / 24, iconBox.height / 24);
+      source.lineWidth = 2;
+      source.lineCap = source.lineJoin = 'round';
+      source.strokeStyle = '#ffb498';
+      for (const shape of svg.children) {
+        const value = name => Number(shape.getAttribute(name));
+        const path = new Path2D(shape.getAttribute('d') || '');
+        if (shape.localName === 'circle') path.arc(value('cx'), value('cy'), value('r'), 0, 2 * Math.PI);
+        if (shape.localName === 'rect') path.roundRect(value('x'), value('y'), value('width'), value('height'), value('rx'));
+        if (shape.localName === 'line') {
+          path.moveTo(value('x1'), value('y1'));
+          path.lineTo(value('x2'), value('y2'));
+        }
+        source.stroke(path);
+      }
+      source.restore();
+      source.font = `600 ${font.fontSize} ${font.fontFamily}`;
+      source.textAlign = 'center';
+      source.textBaseline = 'middle';
+      source.fillStyle = '#ffb498';
+      source.fillText(label.textContent, textBox.left + textBox.width / 2 - bounds.left, textBox.top + textBox.height / 2 - bounds.top + 1);
+    }
+    const first = tabs[0].getBoundingClientRect();
+    slot = first.width;
+    firstCenter = first.left + slot / 2 - bounds.left;
+    pixels = new Uint32Array(source.getImageData(0, 0, source.canvas.width, source.canvas.height).data.buffer);
+    tile.canvas.width = Math.ceil((slot + 26) * scale);
+    tile.canvas.height = Math.ceil(68 * scale);
+    image = tile.createImageData(tile.canvas.width, tile.canvas.height);
+    warped = new Uint32Array(image.data.buffer);
+    return true;
+  }
+
+  return (index, strength, stretch) => {
+    // The backing store is sampled once per size, with a device scale cap.
+    // Each frame reads only the small tile under the lens, never the page.
+    if (!pixels) {
+      const bounds = canvas.getBoundingClientRect();
+      width = bounds.width;
+      height = bounds.height;
+      if (!width || !sampleTabs(bounds)) return false;
+    }
+    const x = firstCenter + index * slot;
+    const y = height / 2;
+    const radius = 27 + 4.5 * strength;
+    const halfWidth = slot / 2 + strength * 5 + stretch * 7;
+    const flat = Math.max(0, halfWidth - radius);
+    const tileWidth = image.width;
+    const tileHeight = image.height;
+    const left = Math.round(x * scale - tileWidth / 2);
+    const top = Math.round(y * scale - tileHeight / 2);
+    const sourceWidth = source.canvas.width;
+    const magnify = 0.092 * strength;
+
+    for (let row = 0; row < tileHeight; row++) {
+      const v = (top + row) / scale - y;
+      const vertical = v * v;
+      for (let col = 0; col < tileWidth; col++) {
+        const u = (left + col) / scale - x;
+        const dx = u - Math.min(flat, Math.max(-flat, u));
+        const distance = Math.sqrt(dx * dx + vertical);
+        const rim = Math.min(1, Math.max(0, (distance - radius + 12) / 12));
+        const bend = strength * 8 * (1 - Math.sqrt(1 - rim * rim)) / radius;
+        const sx = Math.min(sourceWidth - 1, Math.max(0, left + col - Math.round(scale * (u * magnify + dx * bend))));
+        const sy = top + row - Math.round(scale * v * (magnify + bend));
+        warped[row * tileWidth + col] = pixels[sy * sourceWidth + sx];
+      }
+    }
+    tile.putImageData(image, 0, 0);
+    output.clearRect(0, 0, width, height);
+    output.save();
+    output.beginPath();
+    output.roundRect(x - halfWidth, y - radius, 2 * halfWidth, 2 * radius, radius);
+    output.clip();
+    output.drawImage(tile.canvas, left / scale, top / scale, tileWidth / scale, tileHeight / scale);
+    output.fillStyle = `rgba(242, 124, 76, ${0.174 - 0.13 * strength})`;
+    output.fill();
+    output.globalAlpha = strength;
+    const sheen = output.createLinearGradient(x - 13, y - radius, x + 13, y + radius);
+    sheen.addColorStop(0, '#fff7e780');
+    sheen.addColorStop(0.14, '#fff8ee22');
+    sheen.addColorStop(0.48, '#fff0');
+    sheen.addColorStop(0.78, '#fff1');
+    sheen.addColorStop(1, '#ffe1cc4f');
+    output.fillStyle = sheen;
+    output.fill();
+    const edge = output.createLinearGradient(x - halfWidth * 0.68, y - radius, x + halfWidth * 0.68, y + radius);
+    ['#fff', '#fff5', '#fff1', '#ffe3cf55', '#fff'].forEach((color, i) => edge.addColorStop(i / 4, color));
+    output.strokeStyle = edge;
+    output.lineWidth = 2.8;
+    output.stroke();
+    output.restore();
+    return true;
+  };
 }
 
 function todaySegmentedNode(counts = {}) {
@@ -1183,6 +1449,7 @@ function todaySegmentedNode(counts = {}) {
 function plusBtnNode() {
   const btn = el('button', {
     type: 'button', class: 'tabbar-plus', 'data-no-swipe': '',
+    'aria-label': 'Добавить',
     onclick: () => {
       if (currentPage === 3) openTrackSheet({ track: null });
       else openSheet({ task: null });
@@ -1192,11 +1459,14 @@ function plusBtnNode() {
   return btn;
 }
 
-function updateTabbarActive() {
+function updateTabbarActive(animate) {
   if (!tabbarEl) return;
   tabbarEl.querySelectorAll('.tabbar-tab').forEach(t => {
-    t.classList.toggle('active', Number(t.dataset.page) === currentPage);
+    const active = Number(t.dataset.page) === currentPage;
+    t.classList.toggle('active', active);
+    t.setAttribute('aria-pressed', String(active));
   });
+  moveTabbarLens?.(currentPage, animate);
 }
 
 function updatePlusButton() {
@@ -1569,81 +1839,244 @@ function todayActionRow(icon, title, detail, action) {
   ]);
 }
 
-function openTodayReview(tasks, today) {
-  const title = 'today-review-title';
-  const sheet = el('div', { class: 'sheet today-review-sheet' });
-  const dialog = openTodayDialog('sheet-backdrop today-review', today, title, [sheet]);
-  let index = 0;
+// Commit both sides of a split together. Child IDs remain distinct even for equal step names.
+async function splitOverdueTask(parent, steps) {
+  const removedAt = await trashTask(parent.id);
+  const ids = await db.tasks.bulkAdd(steps.map((text, index) => ({
+    text, external_id: crypto.randomUUID().replaceAll('-', '').slice(0, 12), created_at: Date.now(), done_at: 0,
+    track_id: parent.track_id, icon: parent.icon, deadline: parent.deadline,
+    location: parent.location || null, notes: '', blocker: null,
+    planned_for: index === 0 ? parent.planned_for || null : null,
+    planned_order: index === 0 ? parent.planned_order ?? null : null,
+  })), { allKeys: true });
+  const originals = await db.tasks.bulkGet(ids);
+  return async () => db.transaction('rw', db.tasks, async () => {
+    const children = await db.tasks.bulkGet(ids);
+    if (children.some((child, i) => !child || child.updated_at !== originals[i].updated_at)) return false;
+    if (!await restoreTask(parent.id, removedAt)) return false;
+    await db.tasks.where('id').anyOf(ids).modify({ deleted_at: Date.now() });
+    return true;
+  });
+}
+
+function openTodayReview(tasks, today, index = 0) {
+  const heading = el('h2', { id: 'today-review-title', class: 'sheet-title', text: 'Просроченные', tabIndex: -1 });
+  const position = el('span', { class: 'today-review-position' });
+  const header = el('div', { class: 'review-heading' }, [
+    el('div', { class: 'sheet-handle' }), el('div', { class: 'sheet-header' }, [heading, position]),
+  ]);
+  const content = el('div', { class: 'review-content' });
+  const footer = el('div', { class: 'review-footer' });
+  const sheet = el('div', { class: 'sheet today-review-sheet' }, [header, content, footer]);
+  const dialog = openTodayDialog('sheet-backdrop today-review', today, heading.id, [sheet]);
+  const viewport = window.visualViewport;
+  function fitViewport() {
+    if (!viewport) return;
+    dialog.style.height = viewport.height + 'px';
+    dialog.style.top = viewport.offsetTop + 'px';
+  }
+  fitViewport();
+  viewport?.addEventListener('resize', fitViewport);
+  viewport?.addEventListener('scroll', fitViewport);
+  dialog.addEventListener('close', () => {
+    viewport?.removeEventListener('resize', fitViewport);
+    viewport?.removeEventListener('scroll', fitViewport);
+  }, { once: true });
+  let mode = 'review';
   let busy = false;
   const close = () => { if (!busy) dialog.close(); };
-  attachSheetSwipeDown(sheet, close);
+  attachSheetSwipeDown(sheet, close, header);
   dialog.addEventListener('click', event => { if (event.target === dialog) close(); });
-  dialog.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
+  dialog.addEventListener('cancel', event => {
+    if (busy || mode !== 'review') event.preventDefault();
+    if (!busy && mode !== 'review') showTask();
+  });
 
-  function showTask() {
-    const task = tasks[index];
-    const update = async (patch) => {
-      if (busy) return;
-      busy = true;
-      try {
-        await db.transaction('rw', db.tasks, db.tracks, async () => {
-          if (today !== todayISO()) return;
-          const live = await db.tasks.get(task.id);
-          if (!live || live.done_at || live.deleted_at || live.deadline !== task.deadline) return;
-          const track = live.track_id == null ? null : await db.tracks.get(live.track_id);
-          if (track?.category === 'inactive') return;
-          if (patch?.planned_for === today) {
-            if (live.planned_for === today) return;
-            const selected = await db.tasks.filter(t => !t.deleted_at && t.planned_for === today).toArray();
-            const last = selected.reduce((max, t) => Math.max(max, t.planned_order || 0), 0);
-            await db.tasks.update(live.id, { planned_for: today, planned_order: last + 1 });
-          } else if (patch) {
-            await db.tasks.update(live.id, patch);
-          } else {
-            await deleteTaskWithUndo(live.id);
-          }
-        });
+  const button = (label, css, action, icon) => el('button', {
+    type: 'button', class: css, onclick: action,
+  }, [icon && iconNode(icon), label]);
+  const iconButton = (label, icon, action) => el('button', {
+    type: 'button', class: 'review-icon-button', 'aria-label': label, onclick: action,
+  }, [iconNode(icon)]);
+
+  // Re-read the record inside the same transaction as its write. A changed deadline
+  // or blocker makes an open editor stale, including changes from another client.
+  async function apply(change, keepCard = false) {
+    if (busy) return;
+    busy = true;
+    try {
+      const task = tasks[index];
+      const result = await db.transaction('rw', db.tasks, db.tracks, async () => {
+        const live = await db.tasks.get(task.id);
+        if (today !== todayISO() || !live || live.done_at || live.deleted_at || live.deadline !== task.deadline) return;
+        if (keepCard && (live.blocker || '') !== (task.blocker || '')) return;
+        const track = live.track_id == null ? null : await db.tracks.get(live.track_id);
+        if (track?.category === 'inactive') return;
+        const notify = await change(live);
+        return { notify, live: keepCard && await db.tasks.get(live.id) };
+      });
+      if (result?.live) {
+        tasks[index] = result.live;
+        showTask();
+      } else {
         dialog.close();
         await renderMain();
-      } catch (e) {
-        if (isIdbDisconnectError(e)) { await recoverDb(); return; }
-        showError(e);
-      } finally {
-        busy = false;
+        result?.notify?.();
       }
-    };
+    } catch (e) {
+      if (isIdbDisconnectError(e)) await recoverDb();
+      else showError(e);
+    } finally { busy = false; }
+  }
 
+  async function takeToday(live) {
+    if (live.planned_for === today) return;
+    const selected = await db.tasks.filter(t => !t.deleted_at && t.planned_for === today).toArray();
+    const last = selected.reduce((max, t) => Math.max(max, t.planned_order || 0), 0);
+    await db.tasks.update(live.id, { planned_for: today, planned_order: last + 1 });
+  }
+  function moveTo(value) {
+    if (!value || value === tasks[index].deadline) return;
+    apply(async live => {
+      await db.tasks.update(live.id, { deadline: value });
+      return () => showSnackbar({ label: todayDeadline(value, today), onUndo: async () => {
+        await db.transaction('rw', db.tasks, async () => {
+          const current = await db.tasks.get(live.id);
+          if (current && !current.deleted_at && current.deadline === value) {
+            await db.tasks.update(live.id, { deadline: live.deadline });
+          }
+        });
+        await renderMain();
+      } });
+    });
+  }
+  const setBlocker = value => apply(async live => {
+    await db.tasks.update(live.id, { blocker: value.trim() || null });
+  }, true);
+
+  async function confirmSteps(live, steps) {
+    const undo = await splitOverdueTask(live, steps);
+    return () => showSnackbar({ label: 'Разделено на ' + steps.length, onUndo: async () => {
+      const restored = await undo();
+      await renderMain();
+      if (!restored || !document.querySelector('.today-screen') || document.querySelector('dialog[open]')) return;
+      const date = todayISO();
+      const day = composeTaskDay(await listActive(), await listTracks(), date, tomorrowISO());
+      const restoredIndex = day.overdue.findIndex(task => task.id === live.id);
+      if (restoredIndex >= 0) openTodayReview(day.overdue, date, restoredIndex);
+    } });
+  }
+
+  function showTask(nextMode = 'review') {
+    mode = nextMode;
+    const task = tasks[index];
+    const days = Math.max(1, Math.round((Date.parse(today) - Date.parse(task.deadline)) / 86400000));
+    const band = days === 1 ? 1 : days <= 3 ? 2 : days <= 7 ? 3 : 4;
+    const question = ['Что мешает?', 'Нужно сдвинуть срок?', 'Всё ещё актуально? Разбить на шаги?', 'Что будет, если снять её?'][band - 1];
+    position.textContent = (index + 1) + ' из ' + tasks.length;
+    sheet.dataset.mode = mode;
     sheet.style.transform = '';
-    sheet.replaceChildren(
-      el('div', { class: 'sheet-handle' }),
-      el('h2', { id: title, class: 'sheet-title', text: 'Просроченные', tabIndex: -1 }),
-      el('div', { class: 'today-review-position', text: `${index + 1} из ${tasks.length}` }),
-      el('div', { class: 'today-review-task' }, [
-        el('div', { class: 'sheet-title', text: task.text }),
-        el('div', { class: 'today-deadline', text: todayDeadline(task.deadline, today) }),
-      ]),
-      el('div', { class: 'today-review-actions' }, [
-        task.planned_for !== today && el('button', {
-          type: 'button', class: 'sheet-finish', onclick: () => update({ planned_for: today }),
-        }, [iconNode('sun'), 'Взять на сегодня']),
-        todayActionRow('calendar-minus', 'Снять срок', null, () => update({ deadline: null })),
-        todayActionRow('trash-2', 'Удалить', null, () => update(null)),
-      ]),
-      tasks.length > 1 && el('button', {
-        type: 'button', class: 'today-quiet-button', text: 'Следующая',
-        onclick: () => {
-          if (busy) return;
-          index = (index + 1) % tasks.length;
-          showTask();
-        },
-      }),
-    );
-    sheet.querySelector('h2').focus();
+    const card = el('div', { class: 'review-card', style: { '--card-age': 'var(--age-' + band + ')' } });
+    const taskTitle = el('div', { class: 'review-card-title' }, [iconNode(task.icon || DEFAULT_ICON), el('strong', { text: task.text })]);
+    const meta = el('div', { class: 'review-meta' }, [
+      'Висит ' + days + ' ' + pluralizeDays(days) + '　·　', el('span', { text: todayDeadline(task.deadline, today) }),
+    ]);
+    card.append(taskTitle, meta);
+    content.replaceChildren(card);
+    content.scrollTop = 0;
+    footer.replaceChildren();
+    if (mode === 'review') {
+      taskTitle.append(iconButton('Удалить', 'trash-2', () => apply(async live => {
+        const stamp = await trashTask(live.id);
+        return () => showSnackbar({ label: 'Задача удалена', onUndo: async () => {
+          await restoreTask(live.id, stamp);
+          await renderMain();
+        } });
+      })));
+      if (task.blocker) card.append(el('div', { class: 'review-blocker-chip' }, [
+        button(task.blocker, 'review-chip-text', () => showTask('blocker'), 'lock-keyhole'),
+        iconButton('Снять блокер', 'x', () => setBlocker('')),
+      ]));
+      const date = el('input', { type: 'date', class: 'stuck-seg-date-input', value: task.deadline,
+        'aria-label': 'Сдвинуть', onchange: () => moveTo(date.value) });
+      card.append(el('p', { class: 'review-question', text: question }), el('div', { class: 'stuck-segbar' }, [
+        button('Блокер', 'stuck-seg', () => showTask('blocker'), 'lock-keyhole'),
+        button('Разделить', 'stuck-seg', () => showTask('split'), 'git-fork'),
+        el('label', { class: 'stuck-seg stuck-seg-date' }, [iconNode('calendar'), 'Сдвинуть', date]),
+        button('Готово', 'stuck-seg stuck-seg-accent', () => apply(async live => {
+          await markDone(live.id);
+          return () => showUndoSnackbar(live.id);
+        }), 'check'),
+      ]));
+      if (task.planned_for !== today) footer.append(button('Взять на сегодня', 'sheet-finish', () => apply(takeToday), 'sun'));
+      footer.append(button('Снять срок', 'review-unset', () => apply(async live => {
+        await db.tasks.update(live.id, { deadline: null });
+      }), 'calendar-minus'));
+      if (tasks.length > 1) footer.append(button('Следующая задача', 'today-quiet-button', () => {
+        if (!busy) { index = (index + 1) % tasks.length; showTask(); }
+      }));
+    } else {
+      const cancel = button('Отмена', 'review-cancel', () => showTask());
+      if (mode === 'blocker') {
+        const input = el('input', { class: 'review-input', type: 'text', maxLength: 120, placeholder: 'Опиши блокер',
+          value: task.blocker || '', 'aria-label': 'Что мешает?', onkeydown: e => {
+            if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); setBlocker(input.value); }
+          } });
+        card.append(el('label', { class: 'review-field' }, ['Что мешает?', input]));
+        footer.append(cancel, button('Сохранить', 'sheet-finish', () => setBlocker(input.value), 'check'));
+        input.focus({ preventScroll: true });
+      } else {
+        const rows = el('div', { class: 'review-steps' });
+        const add = button('Добавить', 'review-add', () => addRow(true), 'plus');
+        add.append(el('span', { class: 'review-add-suffix', text: ' шаг' }));
+        const save = button('Разделить', 'sheet-finish', () => {
+          const steps = Array.from(rows.querySelectorAll('input'), item => item.value.trim()).filter(Boolean);
+          if (steps.length >= 2) apply(live => confirmSteps(live, steps));
+        }, 'git-fork');
+        function refresh() {
+          const inputs = [...rows.querySelectorAll('input')];
+          add.hidden = inputs.length >= 5;
+          save.disabled = inputs.filter(item => item.value.trim()).length < 2;
+          [...rows.children].forEach((row, i) => {
+            row.firstChild.textContent = i + 1;
+            inputs[i].setAttribute('aria-label', 'Шаг ' + (i + 1));
+            inputs[i].placeholder = i === 0 ? 'Что сделать сначала?' : 'Дальше…';
+            row.lastChild.hidden = inputs.length <= 2;
+          });
+        }
+        function addRow(focus) {
+          if (rows.children.length >= 5) return;
+          const input = el('input', { class: 'review-input', type: 'text', oninput: refresh,
+            onkeydown: e => {
+              if (e.key !== 'Enter' || e.isComposing) return;
+              e.preventDefault();
+              const next = row.nextElementSibling?.querySelector('input');
+              if (next) next.focus();
+              else if (rows.children.length < 5) addRow(true);
+              else if (!save.disabled) save.click();
+            } });
+          const remove = iconButton('Удалить шаг', 'x', () => {
+            const target = row.nextElementSibling || row.previousElementSibling;
+            row.remove(); refresh(); target?.querySelector('input').focus();
+          });
+          const row = el('div', { class: 'review-step' }, [el('span'), input, remove]);
+          rows.append(row); refresh();
+          if (focus) { input.focus({ preventScroll: true }); input.scrollIntoView({ block: 'nearest' }); renderLucide(); }
+        }
+        card.append(el('div', { class: 'review-step-heading' }, ['Шаги · от 2 до 5', add]), rows);
+        addRow(false); addRow(false);
+        footer.append(cancel, save);
+        rows.querySelector('input').focus({ preventScroll: true });
+      }
+    }
     renderLucide();
+    if (mode === 'review' && dialog.classList.contains('open')) heading.focus({ preventScroll: true });
   }
 
   showTask();
-  requestAnimationFrame(() => dialog.classList.add('open'));
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (dialog.open) dialog.classList.add('open');
+  }));
 }
 
 function taskChoiceRow(task, subtitle, checked, onChange) {
@@ -3570,7 +4003,7 @@ function settingsRow({ icon, label, rightText, chevron, onClick, wrapValue = fal
 
 // ---------- export / import ----------
 
-function attachSheetSwipeDown(sheet, close) {
+function attachSheetSwipeDown(sheet, close, surface = sheet) {
   let startY = null;
   let lastDy = 0;
   let dragging = false;
@@ -3579,7 +4012,7 @@ function attachSheetSwipeDown(sheet, close) {
   const CLOSE_PX = 80;
   const isInteractive = (el) => !!(el && el.closest && el.closest('button, input, textarea, a, [role="button"]'));
 
-  sheet.addEventListener('touchstart', (e) => {
+  surface.addEventListener('touchstart', (e) => {
     if (e.touches.length !== 1) return;
     if (sheet.scrollTop > 0) return;
     if (isInteractive(e.target)) return;
@@ -3589,7 +4022,7 @@ function attachSheetSwipeDown(sheet, close) {
     dragStarted = false;
   }, { passive: true });
 
-  sheet.addEventListener('touchmove', (e) => {
+  surface.addEventListener('touchmove', (e) => {
     if (!dragging || startY == null) return;
     const dy = e.touches[0].clientY - startY;
     if (dy <= 0) {
@@ -3629,8 +4062,8 @@ function attachSheetSwipeDown(sheet, close) {
     dragStarted = false;
   };
 
-  sheet.addEventListener('touchend', finish);
-  sheet.addEventListener('touchcancel', finish);
+  surface.addEventListener('touchend', finish);
+  surface.addEventListener('touchcancel', finish);
 }
 
 function todayFilenameISO() {
